@@ -23,7 +23,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no windows pop up on sc
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication, QDialog, QFrame, QToolButton
 
@@ -302,6 +302,336 @@ def test_f11_toggles_full_screen(qtbot, remote):
     qtbot.waitUntil(remote.isFullScreen)
     qtbot.keyClick(remote, Qt.Key.Key_F11)
     qtbot.waitUntil(lambda: not remote.isFullScreen())
+
+
+def title_bar_on_screen(window):
+    """Whether the top of the window's title bar is on some screen, where it can be grabbed."""
+    frame = window.frameGeometry()
+    grip = QPoint(frame.center().x(), frame.top() + 4)
+    return any(s.availableGeometry().contains(grip) for s in QApplication.screens())
+
+
+def test_place_on_main_screen_centres_a_window_left_off_the_desktop(qtbot, remote):
+    """A monitor that was unplugged or rearranged leaves the remote's spot off the desktop: it goes to the
+    middle of the main screen, inside the part the taskbar doesn't cover."""
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.right() + 5000, area.bottom() + 5000)
+    qtbot.waitUntil(lambda: not title_bar_on_screen(remote))
+    rq.place_on_main_screen(remote)
+    frame = remote.frameGeometry()
+    assert area.contains(frame), f"{frame} is not inside {area}"
+    assert abs(frame.center().x() - area.center().x()) <= 1
+    assert abs(frame.center().y() - area.center().y()) <= 1
+
+
+@pytest.mark.parametrize("where", ["left", "below", "above"])
+def test_bring_forward_rescues_a_window_whose_title_bar_is_off_screen(qtbot, remote, where):
+    area = QApplication.primaryScreen().availableGeometry()
+    spot = {"left": (area.left() - 5000, area.top() + 50), "below": (area.left() + 50, area.bottom() + 5000),
+            "above": (area.left() + 50, area.top() - 20)}[where]
+    remote.move(*spot)
+    qtbot.waitUntil(lambda: remote.pos() == QPoint(*spot))
+    rq.bring_forward(remote)
+    assert title_bar_on_screen(remote), remote.frameGeometry()
+
+
+def test_bring_forward_leaves_a_window_on_screen_where_it_is(qtbot, remote):
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.topLeft() + QPoint(20, 20))
+    qtbot.waitUntil(lambda: remote.pos() == area.topLeft() + QPoint(20, 20))
+    before = remote.frameGeometry()
+    for _ in range(3):  # every relaunch raises it: it must not move or creep
+        rq.bring_forward(remote)
+        assert remote.frameGeometry() == before
+
+
+@pytest.mark.parametrize("edge", ["left", "right"])
+def test_bring_forward_leaves_a_window_hanging_off_an_edge_where_it_is(qtbot, remote, edge):
+    """A window the user left partly off the desktop, or straddling two monitors, with enough title bar showing
+    to drag it, stays put: only a lost window is moved."""
+    area = QApplication.primaryScreen().availableGeometry()
+    width = remote.frameGeometry().width()
+    x = area.left() + 200 - width if edge == "left" else area.right() - 200
+    if any(s.availableGeometry().intersects(QRect(x, area.top() + 20, width, 30))
+           for s in QApplication.screens() if s is not QApplication.primaryScreen()):
+        pytest.skip("another screen is on that side")
+    remote.move(x, area.top() + 20)
+    qtbot.waitUntil(lambda: remote.pos() == QPoint(x, area.top() + 20))
+    before = remote.frameGeometry()
+    rq.bring_forward(remote)
+    assert remote.frameGeometry() == before
+
+
+@pytest.mark.parametrize("big", ["maximized", "full screen"])
+def test_bring_forward_leaves_a_maximized_or_full_screen_window_alone(qtbot, remote, big):
+    (remote.showMaximized if big == "maximized" else remote.showFullScreen)()
+    is_big = remote.isMaximized if big == "maximized" else remote.isFullScreen
+    qtbot.waitUntil(is_big)
+    before = remote.geometry()
+    rq.bring_forward(remote)
+    assert is_big() and remote.geometry() == before
+
+
+def test_bring_forward_keeps_a_window_maximized_when_it_was_minimized(qtbot, remote):
+    remote.showMaximized()
+    qtbot.waitUntil(remote.isMaximized)
+    remote.showMinimized()
+    qtbot.waitUntil(remote.isMinimized)
+    rq.bring_forward(remote)
+    qtbot.waitUntil(lambda: not remote.isMinimized())
+    assert remote.isMaximized()
+
+
+def test_bring_forward_lets_qt_place_a_window_never_shown(qtbot, remote):
+    """A dialog shown for the first time is placed by Qt (over its parent): bring_forward() must not mark it
+    as placed by hand, or Qt stops doing that."""
+    from PySide6.QtWidgets import QDialog
+    dialog = QDialog(remote)
+    qtbot.addWidget(dialog)
+    rq.bring_forward(dialog)
+    assert dialog.isVisible()
+    assert not dialog.testAttribute(Qt.WidgetAttribute.WA_Moved)
+
+
+def test_leaving_full_screen_keeps_a_window_maximized(qtbot, remote):
+    remote.showMaximized()
+    qtbot.waitUntil(remote.isMaximized)
+    rq.toggle_full_screen(remote)
+    qtbot.waitUntil(remote.isFullScreen)
+    rq.toggle_full_screen(remote)
+    qtbot.waitUntil(lambda: not remote.isFullScreen())
+    assert remote.isMaximized()
+
+
+def other_remote(qtbot):
+    """A stand-in for the other device's remote: another natural size than the open one."""
+    from PySide6.QtWidgets import QWidget
+    new = QWidget()
+    new.setMinimumSize(300, 200)
+    qtbot.addWidget(new)
+    return new
+
+
+@pytest.mark.parametrize("big", ["maximized", "full screen"])
+def test_new_remote_takes_the_place_of_a_maximized_or_full_screen_one(qtbot, remote, big):
+    """Switching devices: the new remote opens maximized (or full screen) like the old one, and un-maximizes
+    to the old one's normal spot at its own size."""
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.topLeft() + QPoint(30, 40))
+    qtbot.waitUntil(lambda: remote.pos() == area.topLeft() + QPoint(30, 40))
+    normal = remote.normalGeometry()
+    (remote.showMaximized if big == "maximized" else remote.showFullScreen)()
+    qtbot.waitUntil(remote.isMaximized if big == "maximized" else remote.isFullScreen)
+    new = other_remote(qtbot)
+    rq.take_place_of(new, remote)
+    new.show()
+    qtbot.waitUntil(new.isMaximized if big == "maximized" else new.isFullScreen)
+    new.showNormal()
+    qtbot.waitUntil(lambda: not (new.isMaximized() or new.isFullScreen()))
+    assert new.geometry().topLeft() == normal.topLeft()
+    assert new.size() == QSize(300, 200)
+
+
+def test_new_remote_takes_the_spot_of_a_normal_one_at_its_own_size(qtbot, remote):
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.topLeft() + QPoint(30, 40))
+    qtbot.waitUntil(lambda: remote.pos() == area.topLeft() + QPoint(30, 40))
+    new = other_remote(qtbot)
+    rq.take_place_of(new, remote)
+    new.show()
+    qtbot.waitExposed(new)
+    assert new.frameGeometry().topLeft() == remote.frameGeometry().topLeft()
+    assert new.size() == QSize(300, 200) != remote.size()
+    assert not new.isMaximized()
+
+
+def test_new_remote_reaching_off_every_screen_is_rescued(qtbot, remote):
+    """The new remote is taller than the old one, whose spot leaves the new one's title bar off screen."""
+    area = QApplication.primaryScreen().availableGeometry()
+    if len(QApplication.screens()) > 1:
+        pytest.skip("needs a single screen")
+    remote.move(area.left() + 50, area.top() + 50)
+    qtbot.waitUntil(lambda: remote.pos() == QPoint(area.left() + 50, area.top() + 50))
+    remote.move(area.left() - remote.frameGeometry().width() + 10, area.top() + 50)  # its title bar's last 10 px
+    qtbot.waitUntil(lambda: not rq.on_some_screen(remote))
+    new = other_remote(qtbot)
+    rq.take_place_of(new, remote)
+    new.show()
+    qtbot.waitExposed(new)
+    rq.rescue_if_lost(new)
+    assert rq.on_some_screen(new), new.frameGeometry()
+
+
+@pytest.mark.parametrize("extra", [QPoint(0, 400), QPoint(400, 0)], ids=["taller", "wider"])
+def test_window_bigger_than_the_screen_keeps_its_title_bar_corner_on_screen(qapp, extra):
+    """With a large font the remote can be bigger than the screen: centring it would push the title bar's
+    top-left corner off the screen, so it stops at the screen's top and left edges."""
+    area = QApplication.primaryScreen().availableGeometry()
+
+    class BigWindow:  # only what place_on_main_screen() uses
+        moved_to = None
+
+        def frameGeometry(self):
+            return QRect(area.left() + 3000, area.top() - 3000, area.width() + extra.x(), area.height() + extra.y())
+
+        def move(self, x, y):
+            self.moved_to = QPoint(x, y)
+
+    w = BigWindow()
+    rq.place_on_main_screen(w)
+    assert w.moved_to.x() >= area.left() and w.moved_to.y() >= area.top()
+    if extra.y():  # too tall: the top stops at the screen's top, still centred across
+        assert w.moved_to.y() == area.top()
+        assert abs(w.moved_to.x() + w.frameGeometry().width() // 2 - area.center().x()) <= 1
+    else:  # too wide: the left stops at the screen's left, still centred down
+        assert w.moved_to.x() == area.left()
+        assert abs(w.moved_to.y() + w.frameGeometry().height() // 2 - area.center().y()) <= 1
+
+
+def test_place_on_main_screen_without_a_screen_leaves_the_window(monkeypatch, remote):
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: None))
+    before = remote.pos()
+    rq.place_on_main_screen(remote)  # doesn't raise
+    assert remote.pos() == before
+
+
+class FakeScreen:
+    def __init__(self, rect):
+        self.rect = rect
+
+    def availableGeometry(self):
+        return self.rect
+
+
+class FakeWindow:  # only what on_some_screen() uses
+    def __init__(self, frame):
+        self.frame = frame
+
+    def frameGeometry(self):
+        return self.frame
+
+
+@pytest.mark.parametrize("frame, on_screen", [
+    (QRect(1700, 100, 400, 600), True),    # straddles the two monitors
+    (QRect(1800, 1100, 400, 600), True),   # middle of its title bar in the gap below the shorter right monitor
+    (QRect(2000, 1100, 400, 600), False),  # all of it in that gap
+    (QRect(100, -40, 400, 600), False),    # title bar above the top of the desktop
+    (QRect(2100, 1039, 400, 600), False),  # only a 1 px sliver of title bar above the right monitor's taskbar
+], ids=["straddling", "middle-in-gap", "in-gap", "above", "on-taskbar"])
+def test_on_some_screen_with_two_monitors(monkeypatch, qapp, frame, on_screen):
+    """A 1920x1200 main monitor beside a shorter 1920x1080 one with a 40 px taskbar: a window counts as on
+    screen when enough of the strip along its title bar is on one monitor, wherever its middle is."""
+    screens = [FakeScreen(QRect(0, 0, 1920, 1200)), FakeScreen(QRect(1920, 0, 1920, 1040))]
+    monkeypatch.setattr(QApplication, "screens", staticmethod(lambda: screens))
+    assert rq.on_some_screen(FakeWindow(frame)) is on_screen
+
+
+def test_reopening_tv_cast_leaves_it_where_it_was(qtbot, remote):
+    remote.open_cast()
+    qtbot.waitUntil(lambda: remote.cast_window.isVisible())
+    spot = QApplication.primaryScreen().availableGeometry().topLeft() + QPoint(30, 40)
+    remote.cast_window.move(spot)
+    qtbot.waitUntil(lambda: remote.cast_window.pos() == spot)
+    remote.cast_window.close()
+    remote.open_cast()
+    qtbot.waitUntil(lambda: remote.cast_window.isVisible())
+    assert remote.cast_window.pos() == spot
+
+
+@pytest.fixture
+def run_remote(qtbot, qapp, sent, monkeypatch):
+    """Runs rq.run() on the test's QApplication, with steps(windows) in place of app.exec(): windows lists the
+    remote windows run() has shown, newest last."""
+    class Listener:
+        def next_message(self):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(rq, "claim_instance", lambda msg: Listener())
+    # run() makes its own QApplication: hand it the test's one
+    monkeypatch.setattr(rq, "QApplication", type("App", (QApplication,), {"__new__": lambda cls, *a: qapp}))
+    for name in ("setApplicationName", "setDesktopFileName", "setWindowIcon"):
+        monkeypatch.setattr(qapp, name, lambda *a: None)
+    windows = []
+    original_show_event = rq.RemoteWindow.showEvent
+
+    def show_event(self, e):
+        if self not in windows:
+            windows.append(self)
+        original_show_event(self, e)
+    monkeypatch.setattr(rq.RemoteWindow, "showEvent", show_event)
+
+    def go(steps):
+        monkeypatch.setattr(QApplication, "exec", lambda self: steps(windows))
+        try:
+            rq.run()
+        finally:
+            for w in windows:
+                qapp.removeEventFilter(w)
+                w.close()
+        return windows
+    return go
+
+
+def switch_device(qtbot, windows):
+    old = windows[-1]
+    old.switch_device.emit(old.device)
+    qtbot.waitUntil(lambda: len(windows) == 2 and not old.isVisible())
+    return windows[-1]
+
+
+def test_first_window_opens_centred_on_the_main_screen(qtbot, run_remote):
+    def steps(windows):
+        area = QApplication.primaryScreen().availableGeometry()
+        frame = windows[0].frameGeometry()
+        assert abs(frame.center().x() - area.center().x()) <= 1
+        assert abs(frame.center().y() - area.center().y()) <= 1
+    assert len(run_remote(steps)) == 1
+
+
+def test_device_switch_keeps_the_window_where_it_was(qtbot, run_remote):
+    def steps(windows):
+        spot = QApplication.primaryScreen().availableGeometry().topLeft() + QPoint(30, 40)
+        windows[0].move(spot)
+        qtbot.waitUntil(lambda: windows[0].pos() == spot)
+        new = switch_device(qtbot, windows)
+        assert new.pos() == spot and not new.isMaximized()
+    run_remote(steps)
+
+
+def test_device_switch_from_a_lost_window_comes_back_on_screen(qtbot, run_remote):
+    def steps(windows):
+        area = QApplication.primaryScreen().availableGeometry()
+        windows[0].move(area.right() + 5000, area.top())
+        qtbot.waitUntil(lambda: not rq.on_some_screen(windows[0]))
+        new = switch_device(qtbot, windows)
+        assert rq.on_some_screen(new)
+    run_remote(steps)
+
+
+def test_device_switch_from_a_maximized_window_stays_maximized(qtbot, run_remote):
+    def steps(windows):
+        spot = QApplication.primaryScreen().availableGeometry().topLeft() + QPoint(30, 40)
+        windows[0].move(spot)
+        qtbot.waitUntil(lambda: windows[0].pos() == spot)
+        normal = windows[0].normalGeometry()
+        windows[0].showMaximized()
+        qtbot.waitUntil(windows[0].isMaximized)
+        new = switch_device(qtbot, windows)
+        qtbot.waitUntil(new.isMaximized)
+        assert new.normalGeometry().topLeft() == normal.topLeft()  # where it un-maximizes to
+    run_remote(steps)
+
+
+def test_new_cast_window_opens_centred_on_the_main_screen(qtbot, remote):
+    remote.open_cast()
+    qtbot.waitUntil(lambda: remote.cast_window.isVisible())
+    area = QApplication.primaryScreen().availableGeometry()
+    frame = remote.cast_window.frameGeometry()
+    assert abs(frame.center().x() - area.center().x()) <= 1
+    assert frame.top() >= area.top()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows' offscreen platform doesn't resize a full-screen window")
