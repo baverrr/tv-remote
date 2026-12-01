@@ -109,6 +109,8 @@ Commands go to the device you used last. Add `--device samsung` or `--device app
 
 **Casting doesn't start.** The TV fetches files from your computer on port 8199. If you use a firewall, let the TV in. See [Firewall](docs/details.md#firewall).
 
+**The window doesn't show up.** It opens in the middle of your main screen. If it was left on a monitor that's gone (unplugged, asleep or moved), start it again from the menu and it comes back onto a screen you have. A window you placed yourself stays where you put it.
+
 **The Apple TV isn't found.** It must be on the same network. Type its address in the setup window (Settings › Network on the Apple TV).
 
 **The Samsung TV won't turn on.** Some models, like the AU8000, drop off the network in standby. Use the TV's own remote for that.
