@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no windows pop up on sc
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication, QFrame, QToolButton
 
@@ -300,6 +300,70 @@ def test_f11_toggles_full_screen(qtbot, remote):
     qtbot.waitUntil(remote.isFullScreen)
     qtbot.keyClick(remote, Qt.Key.Key_F11)
     qtbot.waitUntil(lambda: not remote.isFullScreen())
+
+
+def test_window_off_every_screen_is_centred_on_the_main_screen(qtbot, remote):
+    """A monitor that was unplugged or rearranged leaves the remote's spot off the desktop: it goes to the
+    middle of the main screen, inside the part the taskbar doesn't cover."""
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.right() + 5000, area.bottom() + 5000)
+    qtbot.waitUntil(lambda: not rq.on_some_screen(remote))
+    rq.place_on_main_screen(remote)
+    frame = remote.frameGeometry()
+    assert rq.on_some_screen(remote)
+    assert area.contains(frame), f"{frame} is not inside {area}"
+    assert abs(frame.center().x() - area.center().x()) <= 1
+    assert abs(frame.center().y() - area.center().y()) <= 1
+
+
+def test_bring_forward_rescues_a_window_off_every_screen(qtbot, remote):
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.left() - 5000, area.top())
+    qtbot.waitUntil(lambda: not rq.on_some_screen(remote))
+    rq.bring_forward(remote)
+    assert rq.on_some_screen(remote)
+
+
+def test_bring_forward_leaves_a_window_on_screen_where_it_is(qtbot, remote):
+    area = QApplication.primaryScreen().availableGeometry()
+    remote.move(area.topLeft())
+    qtbot.waitUntil(lambda: remote.pos() == area.topLeft())
+    rq.bring_forward(remote)
+    assert remote.pos() == area.topLeft()
+
+
+@pytest.mark.parametrize("extra", [QPoint(0, 400), QPoint(400, 0)], ids=["taller", "wider"])
+def test_window_bigger_than_the_screen_keeps_its_title_bar_corner_on_screen(extra):
+    """With a large font the remote can be bigger than the screen: centring it would push the title bar's
+    top-left corner off the screen, so it stops at the screen's top and left edges."""
+    area = QApplication.primaryScreen().availableGeometry()
+
+    class BigWindow:  # only what place_on_main_screen() uses
+        moved_to = None
+
+        def frameGeometry(self):
+            return QRect(area.left() + 3000, area.top() - 3000, area.width() + extra.x(), area.height() + extra.y())
+
+        def move(self, x, y):
+            self.moved_to = QPoint(x, y)
+
+    w = BigWindow()
+    rq.place_on_main_screen(w)
+    assert w.moved_to.x() >= area.left() and w.moved_to.y() >= area.top()
+    assert w.moved_to.x() == area.left() or w.moved_to.y() == area.top()
+
+
+def test_place_on_main_screen_without_a_screen_leaves_the_window(monkeypatch, remote):
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(lambda: None))
+    before = remote.pos()
+    rq.place_on_main_screen(remote)  # doesn't raise
+    assert remote.pos() == before
+
+
+def test_new_cast_window_opens_on_the_main_screen(qtbot, remote):
+    remote.open_cast()
+    qtbot.waitUntil(lambda: remote.cast_window.isVisible())
+    assert rq.on_some_screen(remote.cast_window)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows' offscreen platform doesn't resize a full-screen window")

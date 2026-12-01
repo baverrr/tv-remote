@@ -29,6 +29,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QObject,
+    QPoint,
     QPointF,
     QRectF,
     QSettings,
@@ -378,8 +379,32 @@ def bring_forward(window):
         window.showNormal()
     else:
         window.show()
+    if not on_some_screen(window):  # left on a monitor that has since gone (unplugged, asleep, rearranged)
+        place_on_main_screen(window)
     window.raise_()
     window.activateWindow()
+
+
+def on_some_screen(window):
+    """Whether the middle of the window's title bar is on a screen, where it can be seen and dragged."""
+    frame = window.frameGeometry()
+    grip = QPoint(frame.center().x(), frame.top() + px(8))
+    return any(s.availableGeometry().contains(grip) for s in QApplication.screens())
+
+
+def place_on_main_screen(window):
+    """Centres a shown window on the main (primary) screen, so it doesn't open off the edge of the desktop
+    after monitors are unplugged, rearranged or wake in a different order. Call it after show(): on Windows
+    frameGeometry() includes the title bar from then on (on X11 the frame can arrive later, leaving the
+    window a little low; on Wayland the compositor places windows and move() does nothing)."""
+    screen = QApplication.primaryScreen()
+    if screen is None:  # no display attached right now: wherever the window is will have to do
+        return
+    area = screen.availableGeometry()  # the main screen minus the taskbar (or panels)
+    frame = window.frameGeometry()
+    frame.moveCenter(area.center())
+    # A window bigger than the screen (a large font) keeps its title bar's top-left corner on screen.
+    window.move(max(frame.left(), area.left()), max(frame.top(), area.top()))
 
 
 def place_body(window, body, margin):
@@ -1382,9 +1407,12 @@ class RemoteWindow(QWidget):
         return self.caster
 
     def open_cast(self):
-        if self.cast_window is None:
+        new = self.cast_window is None
+        if new:
             self.cast_window = CastWindow(self)
         bring_forward(self.cast_window)
+        if new:
+            place_on_main_screen(self.cast_window)
 
     def report_progress(self, c):
         """Ask the TV for the playing position (cast thread). Always answers, even on errors, or
@@ -2508,9 +2536,16 @@ def run(cast_window=False):
                 core.save_config(cfg)
             except OSError:
                 pass  # only which remote opens next time
-        if old is not None:
+        keep_spot = old is not None and not (old.isMaximized() or old.isFullScreen())
+        if keep_spot:  # a device switch keeps the old window's spot
             window.move(old.pos())
+        elif (main := QApplication.primaryScreen()) is not None:
+            # Start on the main screen, so Windows doesn't first map it on another monitor (and rescale it
+            # for that monitor's DPI) before place_on_main_screen() moves it.
+            window.move(main.availableGeometry().topLeft())
         window.show()  # before the old one closes, so closing it doesn't quit the app
+        if not keep_spot or not on_some_screen(window):
+            place_on_main_screen(window)
         if old is not None:
             app.removeEventFilter(old)
             old.close()
