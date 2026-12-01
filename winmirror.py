@@ -59,6 +59,13 @@ def pickable(title, class_name, ex_style, owned, cloaked, own_process):
     return not (ex_style & WS_EX_TOOLWINDOW) and not owned
 
 
+def output_technology(reported, adapter_path):
+    """What a display really is. A TV connected through the Cast panel can be reported as plain HDMI (seen
+    with a Samsung TV on Windows 11), but its adapter is always Windows' Wi-Fi Direct Miracast one, whose
+    device path reads like \\\\?\\SWD#WiFiDirect#<address>#Miracast#{...}: that makes it MIRACAST."""
+    return MIRACAST if "#miracast#" in adapter_path.lower() else reported
+
+
 def tv_state(paths):
     """From the active display paths [(gdi_name, output_technology, source)], where the TV is:
     ("extended", gdi_name) when it's a display of its own, ("cloned", None) when it shows the same picture
@@ -260,6 +267,17 @@ class _SourceName(ctypes.Structure):  # DISPLAYCONFIG_SOURCE_DEVICE_NAME
                 ("id", ctypes.c_uint32), ("viewGdiDeviceName", ctypes.c_wchar * 32)]
 
 
+class _AdapterName(ctypes.Structure):  # DISPLAYCONFIG_ADAPTER_NAME
+    _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32), ("adapterId", _LUID),
+                ("id", ctypes.c_uint32), ("adapterDevicePath", ctypes.c_wchar * 128)]
+
+
+def _adapter_path(u, adapter_id):
+    """The device path of the graphics adapter driving a display, or "" if Windows won't say."""
+    name = _AdapterName(type=4, size=ctypes.sizeof(_AdapterName), adapterId=adapter_id)  # ..._GET_ADAPTER_NAME
+    return name.adapterDevicePath if not u.DisplayConfigGetDeviceInfo(ctypes.byref(name)) else ""
+
+
 def display_paths():
     """The active display paths as [(gdi_name, output_technology, source)]: gdi_name is like
     \\\\.\\DISPLAY3 ("" if Windows wouldn't name it), and paths with the same source show the same
@@ -282,7 +300,8 @@ def display_paths():
         src = p.sourceInfo
         name = _SourceName(type=1, size=ctypes.sizeof(_SourceName), adapterId=src.adapterId, id=src.id)
         gdi = name.viewGdiDeviceName if not u.DisplayConfigGetDeviceInfo(ctypes.byref(name)) else ""
-        out.append((gdi, p.targetInfo.outputTechnology, (src.adapterId.LowPart, src.adapterId.HighPart, src.id)))
+        tech = output_technology(p.targetInfo.outputTechnology, _adapter_path(u, p.targetInfo.adapterId))
+        out.append((gdi, tech, (src.adapterId.LowPart, src.adapterId.HighPart, src.id)))
     return out
 
 

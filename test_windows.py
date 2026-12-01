@@ -208,6 +208,28 @@ def test_the_tv_is_found_as_its_own_display_or_a_copy():
     assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY5", tv, "z")]) == ("cloned", None)  # same display
 
 
+@pytest.mark.parametrize("reported, adapter, expected", [
+    # A Samsung TV connected with Win+K, reported as HDMI (5) on its Wi-Fi Direct Miracast adapter
+    (5, r"\\?\SWD#WiFiDirect#tv-address#Miracast#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", 15),
+    (15, "", 15),  # reported as Miracast already
+    (5, r"\\?\PCI#VEN_10DE&DEV_28A1&SUBSYS_171E1025&REV_A1#4&2d946887&0&0030#{5b45201d}", 5),  # a real HDMI monitor
+    (5, "", 5),  # Windows wouldn't name the adapter
+])
+def test_a_tv_cast_with_win_k_is_miracast_whatever_windows_calls_it(reported, adapter, expected):
+    assert winmirror.output_technology(reported, adapter) == expected
+
+
+def test_the_adapter_path_is_asked_for_each_display(monkeypatch):
+    def device_info(ref):
+        info = ref._obj
+        if info.type == 4:  # DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME
+            info.adapterDevicePath = r"\\?\SWD#WiFiDirect#tv-address#Miracast#{x}"
+        return 0
+    assert winmirror._adapter_path(SimpleNamespace(DisplayConfigGetDeviceInfo=device_info),
+                                   winmirror._LUID()).endswith("#Miracast#{x}")
+    assert winmirror._adapter_path(SimpleNamespace(DisplayConfigGetDeviceInfo=lambda ref: 87), winmirror._LUID()) == ""
+
+
 def test_extend_runs_windows_own_display_switch(monkeypatch):
     ran = []
     monkeypatch.setenv("SystemRoot", r"C:\Windows")
