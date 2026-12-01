@@ -902,7 +902,8 @@ class RemoteWindow(QWidget):
         self.keyboard = None
         self.window_view = None  # the chosen window, full screen on the TV (Windows' one-window mirroring)
         self.window_target = None  # (hwnd, title) while waiting for the TV to connect as a display
-        self.extend_asked = False
+        self.extend_asked = False  # DisplaySwitch /extend is run once per pick, not every tick
+        self.tv_last = TV_NONE  # (status, tone) to give if the wait runs out: what was seen last
         self.tv_wait_since = 0.0
         self.tv_wait = QTimer(self, interval=1000)
         self.tv_wait.timeout.connect(self.wait_for_tv)
@@ -1106,7 +1107,7 @@ class RemoteWindow(QWidget):
             menu = QMenu(mirror)
             menu.addAction("Whole screen", whole_screen)
             menu.addAction("One window…", self.mirror_window)
-            stop = menu.addAction("Stop showing the window", self.stop_window_mirror)
+            stop = menu.addAction("Stop showing the window", lambda: self.stop_window_mirror())
             menu.aboutToShow.connect(lambda: stop.setVisible(bool(self.window_view or self.tv_wait.isActive())))
             mirror.setMenu(menu)
             mirror.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -1375,36 +1376,76 @@ class RemoteWindow(QWidget):
         try:
             windows = winmirror.list_windows()
         except OSError as e:
-            self.set_status(f"Couldn't list the windows: {core.describe_error(e)}", "danger")
+            self.set_status(core.describe_error(e), "danger")
             return
+        waiting = self.tv_wait.isActive()
+        self.tv_wait.stop()  # the TV connecting meanwhile mustn't show the old pick while a new one is chosen
         picker = WindowPicker(self, windows)
-        if picker.exec() != QDialog.DialogCode.Accepted or not picker.chosen():
+        opened = time.monotonic()
+        accepted = picker.exec() == QDialog.DialogCode.Accepted
+        chosen = picker.chosen()
+        picker.deleteLater()
+        if not (accepted and chosen):
+            if waiting:
+                self.tv_wait_since += time.monotonic() - opened  # the picker's time doesn't count
+                self.tv_wait.start()
             return
         self.stop_window_mirror(quiet=True)
-        self.window_target, self.extend_asked = picker.chosen(), False
+        hwnd, title = chosen
+        # The window's process now, so a later window given the same handle is never shown instead
+        self.window_target = (hwnd, title, winmirror.window_pid(hwnd))
+        self.extend_asked, self.tv_wait_since, self.tv_last = False, time.monotonic(), TV_NONE
         if self.show_on_tv():
             return
-        if winmirror.tv_display()[0] is None:  # not connected yet (a copy of this screen is switched over)
-            core.press_win_k()  # connect the TV; it's made a display of its own once it's there
+        if self.tv_last == TV_NONE:
+            if not waiting:  # (pressed already for the last pick: Win+K again would close the panel)
+                core.press_win_k()  # connect the TV; it's made a display of its own once it's there
             self.set_status(WINDOW_MIRROR_HINT)
-        self.tv_wait_since = time.monotonic()
+        elif self.tv_last == TV_NOT_FOUND:
+            self.set_status("TV connected · waiting for its display…")
+        elif self.tv_last not in (TV_NOT_EXTENDED, TV_IS_MAIN):  # (those said so already) Windows wouldn't
+            self.set_status(*self.tv_last)                       # list the displays
         self.tv_wait.start()
 
     def show_on_tv(self):
-        """Puts the chosen window on the TV if it's connected as a display of its own; True when it did. A TV
-        showing a copy of this screen (Duplicate, the Cast panel's default) is switched to Extend first."""
-        state, gdi = winmirror.tv_display()
-        if state == "cloned" and not self.extend_asked:
-            self.extend_asked = True
-            winmirror.extend_displays()
-            self.set_status("TV connected · giving it a display of its own…")
+        """Puts the chosen window on the TV once it's connected as a display of its own. A TV showing a copy
+        of this screen (Duplicate, the Cast panel's default) is switched to Extend first. True when there's
+        nothing more to wait for: the window is showing, or it failed and the status says why."""
+        try:
+            state, gdi = winmirror.tv_display()
+            origin = winmirror.monitor_origin(gdi) if state == "extended" else None
+        except OSError as e:
+            self.tv_last = (TV_ERROR[0].format(core.describe_error(e)), "danger")
             return False
-        screen = screen_for(gdi, winmirror.monitor_origin(gdi)) if state == "extended" else None
-        if not screen or is_main_screen(screen) or not self.window_target:
-            return False  # never a black full-screen window over this PC's own screen
-        hwnd, title = self.window_target
+        if state is None:
+            self.tv_last = TV_NONE
+            return False
+        if state == "cloned":
+            self.tv_last = TV_NOT_EXTENDED
+            if not self.extend_asked:
+                self.extend_asked = True
+                try:
+                    winmirror.extend_displays()
+                except OSError:  # DisplaySwitch.exe missing or blocked: Win+P does the same by hand
+                    self.set_status(*TV_NOT_EXTENDED)
+                    return False
+                self.set_status("TV connected · giving it a display of its own…")
+            return False
+        screen = screen_for(gdi, origin)
+        if screen is None:  # Qt hasn't added it yet, or couldn't be matched
+            self.tv_last = TV_NOT_FOUND
+            return False
+        if is_main_screen(screen):  # never a black full-screen window over this PC's own screen
+            if self.tv_last != TV_IS_MAIN:
+                self.set_status(*TV_IS_MAIN)
+            self.tv_last = TV_IS_MAIN
+            return False
+        hwnd, title, pid = self.window_target
         self.window_target = None
-        self.window_view = WindowMirrorView(hwnd, title, screen)
+        if not winmirror.is_window(hwnd) or winmirror.window_pid(hwnd) != pid:
+            self.set_status(f"“{title}” was closed before the TV connected · pick another window", "danger")
+            return True
+        self.window_view = WindowMirrorView(hwnd, title, screen, pid)
         self.window_view.closed.connect(self.window_mirror_closed)
         self.window_view.start()
         if self.window_view:  # it closes itself at once if Windows won't show that window
@@ -1412,12 +1453,12 @@ class RemoteWindow(QWidget):
         return True
 
     def wait_for_tv(self):
-        if self.show_on_tv():
+        if not self.window_target or self.show_on_tv():  # stopped meanwhile, or done
             self.tv_wait.stop()
         elif time.monotonic() - self.tv_wait_since > WAIT_FOR_TV_S:
             self.tv_wait.stop()
             self.window_target = None
-            self.set_status(TV_NOT_EXTENDED if self.extend_asked else TV_NOT_CONNECTED, "danger")
+            self.set_status(*self.tv_last)
 
     def stop_window_mirror(self, quiet=False):
         if self.tv_wait.isActive():
@@ -2347,19 +2388,22 @@ def instance_key():
 
 WAIT_FOR_TV_S = 180  # how long one-window mirroring waits for the TV to connect
 WINDOW_MIRROR_HINT = "Pick the TV in Windows' Cast panel, then Allow on the TV · the window shows on it then"
-TV_NOT_CONNECTED = "The TV didn't connect · try Mirror screen › One window again"
-TV_NOT_EXTENDED = "The TV still copies this screen · press Win+P, choose Extend, then try One window again"
+# What one-window mirroring says when it gives up waiting, by what it saw last: (status, tone)
+TV_NONE = ("The TV didn't connect · try Mirror screen › One window again", "danger")
+TV_NOT_EXTENDED = ("The TV still copies this screen · press Win+P, choose Extend, then try One window again",
+                   "danger")
+TV_NOT_FOUND = ("The TV connected, but its display didn't show up · try One window again", "danger")
+TV_IS_MAIN = ("The TV is your main display · press Win+P, choose Extend, and make your PC's screen the main one",
+              "danger")
+TV_ERROR = ("{}", "danger")  # winmirror says what it couldn't do
 DISCONNECT_HINT = "the TV shows an empty desktop until you disconnect it in the Cast panel (Win+K)"
 STOPPED_WINDOW_MIRROR = (f"Stopped showing the window · {DISCONNECT_HINT}", "accent")
-TV_DISCONNECTED = ("The TV disconnected · stopped showing the window", "accent")
+TV_DISCONNECTED = ("The TV disconnected or stopped being a display of its own · stopped showing the window",
+                   "accent")
 
 
 def is_main_screen(screen):
     return screen is QGuiApplication.primaryScreen()
-
-
-def screen_id(screen):
-    return screen.name(), screen.geometry()
 
 
 def screen_for(gdi_name, origin):
@@ -2407,23 +2451,26 @@ class WindowPicker(QDialog):
 
 class WindowMirrorView(QWidget):
     """Full screen on the TV's display: black, with a live copy of one window (a DWM thumbnail, drawn by
-    Windows' compositor) as large as fits. Esc, the remote's menu or closing that window stop it."""
+    Windows' compositor) as large as fits. It stops from the remote's menu, when the mirrored window
+    closes, when the TV goes away, or with Esc once it's been clicked (it doesn't take the keyboard)."""
 
     closed = Signal(object)  # (status text, tone) for the remote, or None to say nothing
 
-    def __init__(self, hwnd, title, screen):
+    def __init__(self, hwnd, title, screen, pid):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
                          | Qt.WindowType.WindowStaysOnTopHint)
         self.hwnd, self.title = hwnd, title
+        self.pid = pid  # the window's process when it was picked: a later window given the same handle isn't it
         self.setWindowTitle(f"{title} on the TV")
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # the PC keeps the keyboard
-        self.setCursor(Qt.CursorShape.BlankCursor)
         self.thumb = None
         self.minimized = False
-        self.sizes = None  # (window size, own size) the copy was last fitted to
+        self.fitted = None  # (window size, own size) the copy was last fitted to
         self.why = STOPPED_WINDOW_MIRROR
         self.done = False
-        self.tv_screen = screen_id(screen)  # the TV's display; if Qt moves this window off it, it stops
+        # The TV's display, by name: its size or place can change (Miracast settling on a resolution, a new
+        # arrangement) without it going away.
+        self.tv_screen = screen.name()
         self.setScreen(screen)
         self.setGeometry(screen.geometry())
         QGuiApplication.instance().screenRemoved.connect(self.screen_removed)
@@ -2438,27 +2485,33 @@ class WindowMirrorView(QWidget):
             self.stop((str(e), "danger"))
             return
         self.check()
-        self.watch.start()
+        if not self.done:
+            self.watch.start()
 
     def check(self):
-        if not winmirror.is_window(self.hwnd):
+        if self.done:
+            return
+        if not winmirror.is_window(self.hwnd) or winmirror.window_pid(self.hwnd) != self.pid:
             self.stop((f"“{self.title}” was closed · {DISCONNECT_HINT}", "accent"))
             return
-        if screen_id(self.screen()) != self.tv_screen:  # the TV went away and Qt moved this onto a PC screen
+        if self.screen().name() != self.tv_screen:  # the TV went away and Qt moved this onto a PC screen
             self.stop(TV_DISCONNECTED)
             return
         minimized = winmirror.is_minimized(self.hwnd)
         if minimized != self.minimized:
             self.minimized = minimized
             self.update()  # the note about restoring it
-        if minimized:  # DWM would keep showing its last frame, frozen: say why instead
-            self.thumb.hide()
-            self.sizes = None  # placed again once it's restored
-            return
-        sizes = (self.thumb.source_size(), winmirror.client_size(int(self.winId())))
-        if sizes != self.sizes:
-            self.sizes = sizes
-            self.thumb.place(*winmirror.fit(*sizes[0], *sizes[1]))
+        try:
+            if minimized:  # DWM would keep showing its last frame, frozen: say why instead
+                self.thumb.hide()
+                self.fitted = None  # placed again once it's restored
+                return
+            fitted = (self.thumb.source_size(), winmirror.client_size(int(self.winId())))
+            if fitted != self.fitted:
+                self.thumb.place(*winmirror.fit(*fitted[0], *fitted[1]))
+                self.fitted = fitted
+        except OSError as e:
+            self.stop((str(e), "danger"))
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -2478,7 +2531,7 @@ class WindowMirrorView(QWidget):
             super().keyPressEvent(e)
 
     def screen_removed(self, screen):
-        if screen_id(screen) == self.tv_screen:
+        if screen.name() == self.tv_screen:
             self.stop(TV_DISCONNECTED)
 
     def stop(self, why):

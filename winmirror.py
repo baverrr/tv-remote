@@ -4,30 +4,33 @@ Windows' Miracast (Win+K) can only send a whole display to the TV, never a windo
 as an extended display, and the remote puts a borderless black window full screen on it that shows a live
 copy of the chosen window: a DWM thumbnail, the same thing the taskbar previews and Alt+Tab use. The
 compositor draws it on the GPU at the screen's refresh rate, so it works for browsers and video players
-(which draw with the GPU and come out black in GDI captures) and nothing passes through Python.
+(which draw with the GPU and come out black in GDI captures) and nothing passes through Python. The copy
+is of the whole window, frame and title bar included (fSourceClientAreaOnly off), like the taskbar's.
 
 The copy is only as live as the window: Chromium browsers stop drawing a window that's completely covered
 (their native occlusion tracking; --disable-features=CalculateNativeWinOcclusion turns it off), so the TV
-freezes too until part of it shows again. What it can't do: show a minimized window live (DWM only has its last frame, so the TV says to restore it),
-show the mouse pointer, or pick one browser tab (a tab is part of its browser window; drag it out into its
-own window first). The TV's sound is all of the PC's sound, as with whole-screen mirroring.
+freezes too until part of it shows again. What it can't do: show a minimized window live (DWM only has
+its last frame, so the TV says to restore it), show the mouse pointer, or pick one browser tab (a tab is
+part of its browser window; drag it out into its own window first). The TV's sound is all of the PC's
+sound, as with whole-screen mirroring.
 
 Plain ctypes, no Qt; nothing touches ctypes.windll at import time, so this imports (and its pure helpers
 are tested) on Linux too. remote_qt.py has the window picker and the viewer.
 """
 
 import ctypes
+import functools
 import os
-import subprocess  # nosec B404: runs DisplaySwitch.exe from System32, no shell, fixed arguments
+import subprocess  # nosec B404 - runs DisplaySwitch.exe from System32, no shell, fixed arguments
 from ctypes import wintypes as w
 from pathlib import Path
 
 MIRACAST = 15  # DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST
 QDC_ONLY_ACTIVE_PATHS = 2
+ERROR_INSUFFICIENT_BUFFER = 122  # the displays changed between the two QueryDisplayConfig calls
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x80, 0x40000
 GWL_EXSTYLE, GW_OWNER = -20, 4
 DWMWA_CLOAKED = 14
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # DWM_THUMBNAIL_PROPERTIES flags
 DWM_TNP_RECTDESTINATION, DWM_TNP_OPACITY, DWM_TNP_VISIBLE, DWM_TNP_SOURCECLIENTAREAONLY = 0x1, 0x4, 0x8, 0x10
 SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
@@ -37,7 +40,8 @@ SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 def fit(src_w, src_h, dst_w, dst_h):
     """The largest rectangle with the source's shape that fits the destination, centred: (x, y, w, h).
-    A wide window gets bars above and below, a tall one bars at the sides (as on Linux)."""
+    A wide window gets bars above and below, a tall one bars at the sides, as GNOME Network Displays
+    does on Linux."""
     if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
         return 0, 0, 0, 0
     scale = min(dst_w / src_w, dst_h / src_h)
@@ -62,13 +66,37 @@ def tv_state(paths):
     for gdi, tech, source in paths:
         if tech != MIRACAST:
             continue
-        shared = any(s == source and t != MIRACAST for _, t, s in paths)
+        shared = any(t != MIRACAST and (s == source or (gdi and g == gdi)) for g, t, s in paths)
         return ("cloned", None) if shared else ("extended", gdi)
     return None, None
 
 
+def _check(hr, what):
+    """Raises OSError for a failed HRESULT."""
+    if hr < 0:
+        raise OSError(f"Windows couldn't {what} (DWM error {hr & 0xFFFFFFFF:#x})")
+
+
+def _enumerate(what, enum, callback_type, visit, *args):
+    """Runs an Enum*Windows/Monitors call. An exception in the callback would otherwise only be printed
+    by ctypes (nowhere, under pythonw) and end the enumeration early: it's raised here instead."""
+    errors = []
+
+    def guarded(*a):
+        try:
+            visit(*a)
+        except Exception as e:  # noqa: BLE001 - re-raised below, after Windows' enumeration returns
+            errors.append(e)
+            return False
+        return True
+    enum(*args[:-1], callback_type(guarded), args[-1])
+    if errors:
+        raise OSError(f"Couldn't list the {what}: {errors[0]}") from errors[0]
+
+
 # -- Win32 (Windows only)
 
+@functools.cache
 def _user32():
     u = ctypes.windll.user32  # pyright: ignore[reportAttributeAccessIssue] - Windows only
     u.GetWindowTextLengthW.argtypes = [w.HWND]
@@ -76,12 +104,21 @@ def _user32():
     u.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
     u.IsWindowVisible.argtypes = u.IsWindow.argtypes = u.IsIconic.argtypes = [w.HWND]
     u.GetWindow.argtypes, u.GetWindow.restype = [w.HWND, w.UINT], w.HWND
-    u.GetWindowLongPtrW.argtypes, u.GetWindowLongPtrW.restype = [w.HWND, ctypes.c_int], ctypes.c_ssize_t
     u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
     u.GetClientRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
+    u.GetMonitorInfoW.argtypes = [w.HMONITOR, ctypes.c_void_p]
+    # 32-bit user32 has no GetWindowLongPtrW (it's a macro for GetWindowLongW there)
+    long_ptr = getattr(u, "GetWindowLongPtrW", None) or u.GetWindowLongW
+    long_ptr.argtypes, long_ptr.restype = [w.HWND, ctypes.c_int], ctypes.c_ssize_t
     return u
 
 
+def _window_long(hwnd, index):
+    u = _user32()
+    return (getattr(u, "GetWindowLongPtrW", None) or u.GetWindowLongW)(hwnd, index)
+
+
+@functools.cache
 def _dwmapi():
     d = ctypes.windll.dwmapi  # pyright: ignore[reportAttributeAccessIssue] - Windows only
     d.DwmGetWindowAttribute.argtypes = [w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD]
@@ -103,27 +140,31 @@ def window_title(hwnd):
     return buf.value
 
 
+def window_pid(hwnd):
+    """The process a window belongs to (0 once it's gone): tells a window from a later one given the same
+    handle."""
+    pid = w.DWORD(0)
+    _user32().GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
 def list_windows():
     """[(hwnd, title)] of the windows that could be mirrored, in Z order (the one in front first)."""
     u, d = _user32(), _dwmapi()
     found = []
 
-    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     def visit(hwnd, _):
         if not u.IsWindowVisible(hwnd):
-            return True
+            return
         cls = ctypes.create_unicode_buffer(256)
         u.GetClassNameW(hwnd, cls, 256)
         cloaked = ctypes.c_int(0)
         d.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
-        pid = w.DWORD(0)
-        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         title = window_title(hwnd)
-        if pickable(title, cls.value, u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE), bool(u.GetWindow(hwnd, GW_OWNER)),
-                    bool(cloaked.value), pid.value == os.getpid()):
+        if pickable(title, cls.value, _window_long(hwnd, GWL_EXSTYLE), bool(u.GetWindow(hwnd, GW_OWNER)),
+                    bool(cloaked.value), window_pid(hwnd) == os.getpid()):
             found.append((int(hwnd), title))
-        return True
-    u.EnumWindows(visit, 0)
+    _enumerate("windows", u.EnumWindows, ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM), visit, 0)
     return found
 
 
@@ -136,29 +177,37 @@ def is_minimized(hwnd):
 
 
 def client_size(hwnd):
-    """A window's inside size in physical pixels (what a thumbnail's rectangles are measured in)."""
+    """The inside size of a window (the viewer) in physical pixels, which a thumbnail's destination
+    rectangle is measured in. Qt makes the process per-monitor DPI aware, so these are real pixels."""
     r = w.RECT()
     _user32().GetClientRect(hwnd, ctypes.byref(r))
     return r.right - r.left, r.bottom - r.top
 
 
-class ThumbnailProperties(ctypes.Structure):  # DWM_THUMBNAIL_PROPERTIES
+class ThumbnailProperties(ctypes.Structure):  # DWM_THUMBNAIL_PROPERTIES, naturally aligned (48 bytes)
+    # Not packed: with _pack_ = 1, DWM read fVisible from the wrong bytes, and a copy hidden while its window
+    # was minimized never showed again (tried on Windows 11).
     _fields_ = [("dwFlags", w.DWORD), ("rcDestination", w.RECT), ("rcSource", w.RECT),
                 ("opacity", ctypes.c_ubyte), ("fVisible", w.BOOL), ("fSourceClientAreaOnly", w.BOOL)]
 
 
 class Thumbnail:
-    """A live copy of the window `source`, drawn by the compositor inside the window `dest`."""
+    """A live copy of the window `source`, drawn by the compositor inside the window `dest`. Each call
+    raises OSError if Windows refuses it, and after close() there's nothing left to call."""
 
     def __init__(self, dest, source):
         self.source, self.handle = source, ctypes.c_void_p()
-        hr = _dwmapi().DwmRegisterThumbnail(dest, source, ctypes.byref(self.handle))
-        if hr < 0:
-            raise OSError(f"Windows couldn't show that window (DWM error {hr & 0xFFFFFFFF:#x})")
+        _check(_dwmapi().DwmRegisterThumbnail(dest, source, ctypes.byref(self.handle)), "show that window")
+
+    def _live(self):
+        if not self.handle.value:
+            raise OSError("The window's copy was already closed")
+        return self.handle
 
     def source_size(self):
-        size = w.SIZE()
-        _dwmapi().DwmQueryThumbnailSourceSize(self.handle, ctypes.byref(size))
+        """The whole source window's size, frame included (what's copied), in physical pixels."""
+        size, handle = w.SIZE(), self._live()
+        _check(_dwmapi().DwmQueryThumbnailSourceSize(handle, ctypes.byref(size)), "measure that window")
         return size.cx, size.cy
 
     def place(self, x, y, width, height):
@@ -167,11 +216,11 @@ class Thumbnail:
                                 | DWM_TNP_SOURCECLIENTAREAONLY,
                                 rcDestination=w.RECT(x, y, x + width, y + height), opacity=255, fVisible=True,
                                 fSourceClientAreaOnly=False)
-        _dwmapi().DwmUpdateThumbnailProperties(self.handle, ctypes.byref(p))
+        _check(_dwmapi().DwmUpdateThumbnailProperties(self._live(), ctypes.byref(p)), "draw that window")
 
     def hide(self):
         p = ThumbnailProperties(dwFlags=DWM_TNP_VISIBLE, fVisible=False)
-        _dwmapi().DwmUpdateThumbnailProperties(self.handle, ctypes.byref(p))
+        _check(_dwmapi().DwmUpdateThumbnailProperties(self._live(), ctypes.byref(p)), "hide that window")
 
     def close(self):
         if self.handle.value:
@@ -213,15 +262,21 @@ class _SourceName(ctypes.Structure):  # DISPLAYCONFIG_SOURCE_DEVICE_NAME
 
 def display_paths():
     """The active display paths as [(gdi_name, output_technology, source)]: gdi_name is like
-    \\\\.\\DISPLAY3, and paths with the same source show the same picture."""
+    \\\\.\\DISPLAY3 ("" if Windows wouldn't name it), and paths with the same source show the same
+    picture. Raises OSError if Windows won't say."""
     u = ctypes.windll.user32  # pyright: ignore[reportAttributeAccessIssue] - Windows only
-    n_paths, n_modes = ctypes.c_uint32(), ctypes.c_uint32()
-    if u.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), ctypes.byref(n_modes)):
-        return []
-    paths, modes = (_Path * n_paths.value)(), (_Mode * n_modes.value)()
-    if u.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), paths, ctypes.byref(n_modes), modes,
-                            None):
-        return []  # the displays changed between the two calls; the next poll asks again
+    for _ in range(3):  # the displays can change between the two calls (a TV connecting, say): ask again
+        n_paths, n_modes = ctypes.c_uint32(), ctypes.c_uint32()
+        err = u.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), ctypes.byref(n_modes))
+        if err:
+            raise OSError(f"Windows couldn't list the displays (error {err})")
+        paths, modes = (_Path * n_paths.value)(), (_Mode * n_modes.value)()
+        err = u.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), paths, ctypes.byref(n_modes),
+                                   modes, None)
+        if err != ERROR_INSUFFICIENT_BUFFER:
+            break
+    if err:
+        raise OSError(f"Windows couldn't list the displays (error {err})")
     out = []
     for p in paths[:n_paths.value]:
         src = p.sourceInfo
@@ -244,22 +299,21 @@ class _MonitorInfo(ctypes.Structure):  # MONITORINFOEXW
 def monitor_origin(gdi_name):
     """The top-left corner of the display named gdi_name, in desktop pixels, or None. Qt places each
     screen at that same point (only its size is scaled), which is how the viewer finds the TV's screen."""
-    u = ctypes.windll.user32  # pyright: ignore[reportAttributeAccessIssue] - Windows only
-    u.GetMonitorInfoW.argtypes = [w.HMONITOR, ctypes.c_void_p]
+    u = _user32()
     found = []
 
-    @ctypes.WINFUNCTYPE(w.BOOL, w.HMONITOR, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
     def visit(mon, _dc, _rect, _):
         info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
         if u.GetMonitorInfoW(mon, ctypes.byref(info)) and info.szDevice == gdi_name:
             found.append((info.rcMonitor.left, info.rcMonitor.top))
-        return True
-    u.EnumDisplayMonitors(None, None, visit, 0)
+    _enumerate("displays", u.EnumDisplayMonitors, ctypes.WINFUNCTYPE(w.BOOL, w.HMONITOR, w.HDC, ctypes.POINTER(w.RECT),
+                                                         w.LPARAM), visit, None, None, 0)
     return found[0] if found else None
 
 
 def extend_displays():
     """Switches Windows to Extend (Win+P), so the TV becomes a display of its own instead of a copy of
-    this screen. The other displays are left as they are when they already extend the desktop."""
+    this screen. The other displays are left as they are when they already extend the desktop. Raises
+    OSError if DisplaySwitch.exe can't be started."""
     exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "DisplaySwitch.exe"
     subprocess.Popen([str(exe), "/extend"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # nosec B603

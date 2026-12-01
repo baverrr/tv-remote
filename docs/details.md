@@ -134,8 +134,7 @@ On Windows, **Mirror screen** asks what to send:
 - **One window…** lists your open windows. Pick one, then pick the TV in the Cast panel and press **Allow**.
   The remote makes the TV a display of its own (like Win+P › Extend) and shows a live copy of that window
   on it, as large as fits, with black bars. The window stays on your PC, where you keep using it. **Stop
-  showing the window** (same menu) or Esc on the TV's screen stops it; then disconnect the TV in the Cast
-  panel.
+  showing the window** (same menu) stops it; then disconnect the TV in the Cast panel.
 
 On Windows the sound goes along by itself, all of it, not just the window's.
 
@@ -150,12 +149,16 @@ stay smooth. `winmirror.py` has the details.
 - **Covered browsers freeze.** Chrome, Edge and Brave stop drawing a window that other windows cover
   completely, so the TV picture stops too. Keep a bit of the browser window showing, or add
   `--disable-features=CalculateNativeWinOcclusion` to the end of the browser shortcut's Target and restart
-  the browser. Video players such as mpv keep going while covered. Firefox hasn't been tried.
+  the browser. Even with it, a browser window that's resized or restored while completely covered can
+  stay black on the TV until part of it shows. Other apps and Firefox haven't been tried covered.
 - **One browser tab:** not on its own. The TV shows the whole browser window, tabs and address bar
   included. Drag the tab out into a window of its own first, or press F11 in the browser for full screen.
 - **Minimized windows** have no live picture. The TV says so until you restore the window.
 - **The mouse pointer** isn't shown on the TV.
-- **Extend** moves the TV off "Duplicate". Windows you drag past the edge of your screen land on the TV.
+- **Extend** moves the TV off "Duplicate", and stays after you stop (Win+P changes it back). It also turns
+  on a screen you had off with "Second screen only". Windows you drag past the edge of your screen land on
+  the TV, behind the copy.
+- Your PC's main screen is never used: if the TV is the main display, the remote asks you to change that.
 - If the TV still shows a copy of your screen after connecting, press Win+P, choose **Extend**, and pick
   **One window…** again.
 

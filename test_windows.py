@@ -205,6 +205,7 @@ def test_the_tv_is_found_as_its_own_display_or_a_copy():
     assert winmirror.tv_state([laptop, monitor]) == (None, None)
     assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY7", tv, "c")]) == ("extended", r"\\.\DISPLAY7")
     assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY5", tv, "b")]) == ("cloned", None)  # Duplicate
+    assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY5", tv, "z")]) == ("cloned", None)  # same display
 
 
 def test_extend_runs_windows_own_display_switch(monkeypatch):
@@ -225,3 +226,52 @@ def test_a_thumbnail_windows_refuses_is_an_error(monkeypatch):
     with pytest.raises(OSError, match="0x80070057"):
         winmirror.Thumbnail(1, 2)
     assert calls == [(1, 2)]
+
+
+def test_the_win32_structures_have_windows_sizes():
+    sizes = {winmirror.ThumbnailProperties: 48,  # DWM_THUMBNAIL_PROPERTIES, naturally aligned
+             winmirror._Path: 72, winmirror._Mode: 64,  # DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_MODE_INFO
+             winmirror._SourceName: 84, winmirror._MonitorInfo: 104}  # ..._SOURCE_DEVICE_NAME, MONITORINFOEXW
+    assert {t: ctypes.sizeof(t) for t in sizes} == sizes
+    assert winmirror.ThumbnailProperties.fVisible.offset == 40  # where DWM reads it (checked on Windows 11)
+
+
+def test_a_closed_thumbnail_refuses_further_calls(monkeypatch):
+    unregistered = []
+    monkeypatch.setattr(winmirror, "_dwmapi", lambda: SimpleNamespace(
+        DwmRegisterThumbnail=lambda dest, source, handle: setattr(handle._obj, "value", 5) or 0,
+        DwmUnregisterThumbnail=unregistered.append))
+    thumb = winmirror.Thumbnail(1, 2)
+    thumb.close()
+    thumb.close()  # once is enough
+    assert len(unregistered) == 1
+    with pytest.raises(OSError, match="already closed"):
+        thumb.source_size()
+
+
+def test_an_error_inside_a_window_listing_isnt_lost():
+    seen = []
+
+    def enum(callback, lparam):  # Windows calls back for each window until told to stop
+        for hwnd in (1, 2, 3):
+            if not callback(hwnd, lparam):
+                break
+            seen.append(hwnd)
+
+    def visit(hwnd, _):
+        if hwnd == 2:
+            raise ValueError("bad window")
+    with pytest.raises(OSError, match="bad window"):
+        winmirror._enumerate("windows", enum, lambda f: f, visit, 0)
+    assert seen == [1]  # stopped at the failure, and said so
+
+
+def test_the_displays_are_asked_again_when_they_change_meanwhile(monkeypatch):
+    answers = iter([winmirror.ERROR_INSUFFICIENT_BUFFER, 0])
+    user32 = SimpleNamespace(GetDisplayConfigBufferSizes=lambda *a: 0,
+                             QueryDisplayConfig=lambda *a: next(answers), DisplayConfigGetDeviceInfo=lambda *a: 0)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+    assert winmirror.display_paths() == []  # (no displays in the fake) and no error
+    user32.QueryDisplayConfig = lambda *a: 5  # ERROR_ACCESS_DENIED, e.g. on the secure desktop
+    with pytest.raises(OSError, match="error 5"):
+        winmirror.display_paths()
