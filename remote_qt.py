@@ -29,7 +29,6 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QObject,
-    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -375,33 +374,68 @@ def hbox(*widgets, spacing=8):
     return row
 
 
+BIG_STATES = Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen
+
+
 def bring_forward(window):
-    if window.isMinimized():
-        window.showNormal()
-    else:
-        window.show()
-    # Left on a monitor that has since gone (unplugged, asleep, rearranged)? Maximized and full-screen windows
-    # are kept on a live screen by the system, and cover the taskbar strip on_some_screen() leaves out.
-    if not (window.isMaximized() or window.isFullScreen() or on_some_screen(window)):
-        place_on_main_screen(window)
+    """Shows a window (again) in front, on a screen that still exists."""
+    # Un-minimize without showNormal(), which would also drop a maximized or full-screen state.
+    window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+    # A window never shown has no spot yet: Qt places it on show() (a dialog over its parent).
+    shown_before = window.windowHandle() is not None
+    window.show()
+    if shown_before:
+        rescue_if_lost(window)
     window.raise_()
     window.activateWindow()
 
 
 def on_some_screen(window):
-    """Whether enough of the strip along the window's top (its title bar) is on one screen to see and drag it:
-    a window straddling two monitors, or with its middle in the gap beside a shorter one, still counts."""
+    """Whether enough of the strip along a normal window's top (its title bar) is on one screen, outside the
+    taskbar, to see and drag it: a window hanging off an edge or straddling two monitors still counts."""
     frame = window.frameGeometry()
     strip = QRect(frame.left(), frame.top(), frame.width(), px(24))
-    enough = min(px(60), frame.width())
-    return any(s.availableGeometry().intersected(strip).width() >= enough for s in QApplication.screens())
+    wide, tall = min(px(60), frame.width()), px(8)  # tall: the top of the title bar, not just its bottom edge
+
+    def shows(s):
+        seen = s.availableGeometry().intersected(strip)
+        return seen.width() >= wide and seen.height() >= tall
+    return any(shows(s) for s in QApplication.screens())
+
+
+def rescue_if_lost(window):
+    """A shown normal window whose title bar is off every screen (its monitor unplugged, asleep or
+    rearranged) comes back onto one, by Qt's own restoreGeometry() check. Only then: that check also pulls
+    in a window the user left hanging off an edge, and nudges full-screen ones. Maximized and full-screen
+    windows are kept on a live screen by the system."""
+    if not window.windowState() & BIG_STATES and not on_some_screen(window):
+        window.restoreGeometry(window.saveGeometry())
+
+
+def take_place_of(window, old):
+    """A new window replacing an open one (switching devices) opens where it was, maximized or full screen
+    if it was, at its own size (the other device's remote has another layout). Call it before show(), and
+    rescue_if_lost() after: its own size can reach past the screen's edge where the old one didn't."""
+    natural = window.size() if window.testAttribute(Qt.WidgetAttribute.WA_Resized) else (
+        window.sizeHint().expandedTo(window.minimumSize()))  # place_body resized it, or the layout's size
+    window.restoreGeometry(old.saveGeometry())  # spot, maximized/full-screen state, and the old size...
+    normal = window.normalGeometry() if window.windowState() & BIG_STATES else window.geometry()
+    normal.setSize(natural)  # ...which the new remote doesn't keep
+    if window.windowState() & BIG_STATES:
+        state = window.windowState()
+        window.setWindowState(Qt.WindowState.WindowNoState)
+        window.setGeometry(normal)  # what it un-maximizes to
+        window.setWindowState(state)
+    else:
+        window.setGeometry(normal)
 
 
 def place_on_main_screen(window):
-    """Centres a shown window on the main (primary) screen, so it doesn't sit off the edge of the desktop
-    after monitors are unplugged, rearranged or wake in a different order. The window must be shown: on
-    Windows frameGeometry() includes the title bar from then on (on X11 the frame can arrive later, leaving
-    the window a little low; on Wayland the compositor places windows and move() does nothing)."""
+    """Centres a shown window on the main (primary) screen: where the remote and a new TV Cast window open,
+    whatever spot Windows would pick after monitors are unplugged, rearranged or wake in a different order.
+    The window must be shown: on Windows frameGeometry() includes the title bar from then on (on X11 the
+    frame can arrive later, leaving the window a little low; on Wayland the compositor places windows and
+    move() does nothing)."""
     screen = QApplication.primaryScreen()
     if screen is None:  # no display attached right now: wherever the window is will have to do
         return
@@ -443,7 +477,8 @@ def place_body(window, body, margin):
 
 
 def toggle_full_screen(window):
-    window.showNormal() if window.isFullScreen() else window.showFullScreen()
+    # Toggle only the full-screen bit: showNormal() would also drop a maximized state it had before F11.
+    window.setWindowState(window.windowState() ^ Qt.WindowState.WindowFullScreen)
 
 
 class DPad(QWidget):
@@ -2541,18 +2576,17 @@ def run(cast_window=False):
                 core.save_config(cfg)
             except OSError:
                 pass  # only which remote opens next time
-        if old is not None:  # a device switch keeps the old window's spot
-            if old.isMaximized() or old.isFullScreen():  # pos() is the maximized frame: use the spot it restores to
-                window.move(old.normalGeometry().topLeft() - (old.geometry().topLeft() - old.frameGeometry().topLeft()))
-            else:
-                window.move(old.pos())
+        if old is not None:
+            take_place_of(window, old)
         elif (main := QApplication.primaryScreen()) is not None:
             # Start on the main screen, so Windows doesn't first map it on another monitor (and rescale it
             # for that monitor's DPI) before place_on_main_screen() moves it.
             window.move(main.availableGeometry().topLeft())
         window.show()  # before the old one closes, so closing it doesn't quit the app
-        if old is None or not on_some_screen(window):
+        if old is None:
             place_on_main_screen(window)
+        else:
+            rescue_if_lost(window)
         if old is not None:
             app.removeEventFilter(old)
             old.close()
