@@ -61,7 +61,7 @@ def pickable(title, class_name, ex_style, owned, cloaked, own_process):
 
 def output_technology(reported, adapter_path):
     """What a display really is. A TV connected through the Cast panel can be reported as plain HDMI (seen
-    with a Samsung TV on Windows 11), but its adapter is always Windows' Wi-Fi Direct Miracast one, whose
+    with a Samsung TV on Windows 11), but its adapter is Windows' Wi-Fi Direct Miracast one, whose
     device path reads like \\\\?\\SWD#WiFiDirect#<address>#Miracast#{...}: that makes it MIRACAST."""
     return MIRACAST if "#miracast#" in adapter_path.lower() else reported
 

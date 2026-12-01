@@ -251,9 +251,12 @@ def test_a_thumbnail_windows_refuses_is_an_error(monkeypatch):
 
 
 def test_the_win32_structures_have_windows_sizes():
+    w = ctypes.sizeof(ctypes.c_wchar)  # 2 on Windows; 4 on Linux, where the name buffers grow to match
     sizes = {winmirror.ThumbnailProperties: 48,  # DWM_THUMBNAIL_PROPERTIES, naturally aligned
              winmirror._Path: 72, winmirror._Mode: 64,  # DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_MODE_INFO
-             winmirror._SourceName: 84, winmirror._MonitorInfo: 104}  # ..._SOURCE_DEVICE_NAME, MONITORINFOEXW
+             winmirror._SourceName: 20 + 32 * w,  # DISPLAYCONFIG_SOURCE_DEVICE_NAME: 84 on Windows
+             winmirror._AdapterName: 20 + 128 * w,  # DISPLAYCONFIG_ADAPTER_NAME: 276 on Windows
+             winmirror._MonitorInfo: 40 + 32 * w}  # MONITORINFOEXW: 104 on Windows
     assert {t: ctypes.sizeof(t) for t in sizes} == sizes
     assert winmirror.ThumbnailProperties.fVisible.offset == 40  # where DWM reads it (checked on Windows 11)
 
@@ -297,3 +300,30 @@ def test_the_displays_are_asked_again_when_they_change_meanwhile(monkeypatch):
     user32.QueryDisplayConfig = lambda *a: 5  # ERROR_ACCESS_DENIED, e.g. on the secure desktop
     with pytest.raises(OSError, match="error 5"):
         winmirror.display_paths()
+
+
+def test_a_cast_tv_reported_as_hdmi_is_found_by_its_target_adapter(monkeypatch):
+    gpu, wifi = winmirror._LUID(LowPart=7), winmirror._LUID(LowPart=9)  # the PC's adapter, the Miracast one
+
+    def sizes(flags, n_paths, n_modes):
+        n_paths._obj.value, n_modes._obj.value = 1, 0
+        return 0
+
+    def query(flags, n_paths, paths, n_modes, modes, _):
+        p = paths[0]
+        p.sourceInfo.adapterId, p.sourceInfo.id = gpu, 1
+        p.targetInfo.adapterId, p.targetInfo.outputTechnology = wifi, 5  # HDMI, as Windows said for the TV
+        return 0
+
+    def device_info(ref):
+        info = ref._obj
+        if info.type == 1:  # the source's name
+            info.viewGdiDeviceName = r"\\.\DISPLAY8"
+        elif info.type == 4 and info.adapterId.LowPart == wifi.LowPart:  # only the target's adapter is Miracast
+            info.adapterDevicePath = r"\\?\SWD#WiFiDirect#tv-address#Miracast#{5b45201d}"
+        return 0
+    user32 = SimpleNamespace(GetDisplayConfigBufferSizes=sizes, QueryDisplayConfig=query,
+                             DisplayConfigGetDeviceInfo=device_info)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+    assert winmirror.display_paths() == [(r"\\.\DISPLAY8", winmirror.MIRACAST, (7, 0, 1))]
+    assert winmirror.tv_display() == ("extended", r"\\.\DISPLAY8")
