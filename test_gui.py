@@ -332,8 +332,27 @@ def test_bring_forward_leaves_a_window_on_screen_where_it_is(qtbot, remote):
     assert remote.pos() == area.topLeft()
 
 
+def test_bring_forward_leaves_a_maximized_window_alone(qtbot, remote):
+    remote.showMaximized()
+    qtbot.waitUntil(remote.isMaximized)
+    before = remote.frameGeometry()
+    rq.bring_forward(remote)
+    assert remote.isMaximized() and remote.frameGeometry() == before
+
+
+@pytest.mark.parametrize("visible, on_screen", [(200, True), (10, False)])
+def test_window_counts_as_on_screen_when_enough_title_bar_shows(qtbot, remote, visible, on_screen):
+    """A window hanging off the desktop's left edge counts as on screen while enough of its title bar shows
+    to drag it, wherever its middle is."""
+    left = min(s.availableGeometry().left() for s in QApplication.screens())
+    top = QApplication.primaryScreen().availableGeometry().top()
+    remote.move(left + visible - remote.frameGeometry().width(), top)
+    qtbot.waitUntil(lambda: remote.frameGeometry().right() < left + visible)
+    assert rq.on_some_screen(remote) is on_screen
+
+
 @pytest.mark.parametrize("extra", [QPoint(0, 400), QPoint(400, 0)], ids=["taller", "wider"])
-def test_window_bigger_than_the_screen_keeps_its_title_bar_corner_on_screen(extra):
+def test_window_bigger_than_the_screen_keeps_its_title_bar_corner_on_screen(qapp, extra):
     """With a large font the remote can be bigger than the screen: centring it would push the title bar's
     top-left corner off the screen, so it stops at the screen's top and left edges."""
     area = QApplication.primaryScreen().availableGeometry()
@@ -350,7 +369,12 @@ def test_window_bigger_than_the_screen_keeps_its_title_bar_corner_on_screen(extr
     w = BigWindow()
     rq.place_on_main_screen(w)
     assert w.moved_to.x() >= area.left() and w.moved_to.y() >= area.top()
-    assert w.moved_to.x() == area.left() or w.moved_to.y() == area.top()
+    if extra.y():  # too tall: the top stops at the screen's top, still centred across
+        assert w.moved_to.y() == area.top()
+        assert abs(w.moved_to.x() + w.frameGeometry().width() // 2 - area.center().x()) <= 1
+    else:  # too wide: the left stops at the screen's left, still centred down
+        assert w.moved_to.x() == area.left()
+        assert abs(w.moved_to.y() + w.frameGeometry().height() // 2 - area.center().y()) <= 1
 
 
 def test_place_on_main_screen_without_a_screen_leaves_the_window(monkeypatch, remote):
@@ -360,10 +384,13 @@ def test_place_on_main_screen_without_a_screen_leaves_the_window(monkeypatch, re
     assert remote.pos() == before
 
 
-def test_new_cast_window_opens_on_the_main_screen(qtbot, remote):
+def test_new_cast_window_opens_centred_on_the_main_screen(qtbot, remote):
     remote.open_cast()
     qtbot.waitUntil(lambda: remote.cast_window.isVisible())
-    assert rq.on_some_screen(remote.cast_window)
+    area = QApplication.primaryScreen().availableGeometry()
+    frame = remote.cast_window.frameGeometry()
+    assert abs(frame.center().x() - area.center().x()) <= 1
+    assert frame.top() >= area.top()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows' offscreen platform doesn't resize a full-screen window")

@@ -31,6 +31,7 @@ from PySide6.QtCore import (
     QObject,
     QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSettings,
     QSize,
@@ -379,24 +380,28 @@ def bring_forward(window):
         window.showNormal()
     else:
         window.show()
-    if not on_some_screen(window):  # left on a monitor that has since gone (unplugged, asleep, rearranged)
+    # Left on a monitor that has since gone (unplugged, asleep, rearranged)? Maximized and full-screen windows
+    # are kept on a live screen by the system, and cover the taskbar strip on_some_screen() leaves out.
+    if not (window.isMaximized() or window.isFullScreen() or on_some_screen(window)):
         place_on_main_screen(window)
     window.raise_()
     window.activateWindow()
 
 
 def on_some_screen(window):
-    """Whether the middle of the window's title bar is on a screen, where it can be seen and dragged."""
+    """Whether enough of the strip along the window's top (its title bar) is on one screen to see and drag it:
+    a window straddling two monitors, or with its middle in the gap beside a shorter one, still counts."""
     frame = window.frameGeometry()
-    grip = QPoint(frame.center().x(), frame.top() + px(8))
-    return any(s.availableGeometry().contains(grip) for s in QApplication.screens())
+    strip = QRect(frame.left(), frame.top(), frame.width(), px(24))
+    enough = min(px(60), frame.width())
+    return any(s.availableGeometry().intersected(strip).width() >= enough for s in QApplication.screens())
 
 
 def place_on_main_screen(window):
-    """Centres a shown window on the main (primary) screen, so it doesn't open off the edge of the desktop
-    after monitors are unplugged, rearranged or wake in a different order. Call it after show(): on Windows
-    frameGeometry() includes the title bar from then on (on X11 the frame can arrive later, leaving the
-    window a little low; on Wayland the compositor places windows and move() does nothing)."""
+    """Centres a shown window on the main (primary) screen, so it doesn't sit off the edge of the desktop
+    after monitors are unplugged, rearranged or wake in a different order. The window must be shown: on
+    Windows frameGeometry() includes the title bar from then on (on X11 the frame can arrive later, leaving
+    the window a little low; on Wayland the compositor places windows and move() does nothing)."""
     screen = QApplication.primaryScreen()
     if screen is None:  # no display attached right now: wherever the window is will have to do
         return
@@ -2536,15 +2541,17 @@ def run(cast_window=False):
                 core.save_config(cfg)
             except OSError:
                 pass  # only which remote opens next time
-        keep_spot = old is not None and not (old.isMaximized() or old.isFullScreen())
-        if keep_spot:  # a device switch keeps the old window's spot
-            window.move(old.pos())
+        if old is not None:  # a device switch keeps the old window's spot
+            if old.isMaximized() or old.isFullScreen():  # pos() is the maximized frame: use the spot it restores to
+                window.move(old.normalGeometry().topLeft() - (old.geometry().topLeft() - old.frameGeometry().topLeft()))
+            else:
+                window.move(old.pos())
         elif (main := QApplication.primaryScreen()) is not None:
             # Start on the main screen, so Windows doesn't first map it on another monitor (and rescale it
             # for that monitor's DPI) before place_on_main_screen() moves it.
             window.move(main.availableGeometry().topLeft())
         window.show()  # before the old one closes, so closing it doesn't quit the app
-        if not keep_spot or not on_some_screen(window):
+        if old is None or not on_some_screen(window):
             place_on_main_screen(window)
         if old is not None:
             app.removeEventFilter(old)
