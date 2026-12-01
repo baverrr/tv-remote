@@ -123,11 +123,39 @@ Then close and reopen the remote (opening it again only brings the open window f
 
 ## Screen mirroring (Samsung)
 
-**Mirror screen** opens GNOME Network Displays on Linux, or Windows' own Cast panel (Win+K) on Windows. Pick
-the TV there, then press **Allow** on the TV. Choose the whole screen or one window (e.g. your browser);
-a shared window keeps streaming while it's covered or minimized. On Windows the sound goes along by itself;
-on Linux, install with `--audio` for it. Apps that should stay on your own speakers or headset (Discord,
-Zoom, Teams, …) are listed in `~/.config/tv-remote/mirror-audio.json`.
+**Mirror screen** opens GNOME Network Displays on Linux. Pick the TV there, then press **Allow** on the TV.
+Choose the whole screen or one window (e.g. your browser); a shared window keeps streaming while it's
+covered or minimized. Install with `--audio` for the sound to go along. Apps that should stay on your own
+speakers or headset (Discord, Zoom, Teams, …) are listed in `~/.config/tv-remote/mirror-audio.json`.
+
+On Windows, **Mirror screen** asks what to send:
+
+- **Whole screen** opens Windows' own Cast panel (Win+K). Pick the TV there, then press **Allow** on the TV.
+- **One window…** lists your open windows. Pick one, then pick the TV in the Cast panel and press **Allow**.
+  The remote makes the TV a display of its own (like Win+P › Extend) and shows a live copy of that window
+  on it, as large as fits, with black bars. The window stays on your PC, where you keep using it. **Stop
+  showing the window** (same menu) or Esc on the TV's screen stops it; then disconnect the TV in the Cast
+  panel.
+
+On Windows the sound goes along by itself, all of it, not just the window's.
+
+<details>
+<summary>One window on Windows: what works and what doesn't</summary>
+
+Windows' Miracast only sends whole displays, so the remote puts a black full-screen window on the TV's
+display and has Windows draw a live copy of the chosen window into it (a DWM thumbnail, the same thing
+taskbar previews use). Windows' compositor draws it on the graphics card, so browsers and video players
+stay smooth, and the window keeps updating while other windows cover it. `winmirror.py` has the details.
+
+- **One browser tab:** not on its own. The TV shows the whole browser window, tabs and address bar
+  included. Drag the tab out into a window of its own first, or press F11 in the browser for full screen.
+- **Minimized windows** have no live picture. The TV says so until you restore the window.
+- **The mouse pointer** isn't shown on the TV.
+- **Extend** moves the TV off "Duplicate". Windows you drag past the edge of your screen land on the TV.
+- If the TV still shows a copy of your screen after connecting, press Win+P, choose **Extend**, and pick
+  **One window…** again.
+
+</details>
 
 <details>
 <summary>Mirroring one window smoothly on Linux (a patched GNOME Network Displays)</summary>
@@ -281,7 +309,7 @@ drawn with [archgram](https://github.com/byabas/archgram) from
 | Apps | REST on `http://TV:8001/api/v2/applications/<id>`: each known app ID is checked (404 = not installed), and apps open with a POST. |
 | Power | `http://TV:8001/api/v2/` reports on or standby; power-on is a Wake-on-LAN packet. |
 | Casting | The TV's DLNA renderer (port 9197). A small server on the PC (port 8199) serves only the file that's playing, only to the TV, under a link that stops working when the queue moves on. |
-| Mirroring | GNOME Network Displays (Miracast over Wi-Fi Direct); `mirror_audio.py` routes sound through PipeWire while it streams. On Windows, Windows' own Cast panel. |
+| Mirroring | GNOME Network Displays (Miracast over Wi-Fi Direct); `mirror_audio.py` routes sound through PipeWire while it streams. On Windows, Windows' own Cast panel, and for one window a live DWM copy on the TV as an extended display (`winmirror.py`). |
 
 </details>
 
@@ -295,6 +323,7 @@ drawn with [archgram](https://github.com/byabas/archgram) from
 | `cast.py` | Casting: the file server, the DLNA client and the play queue |
 | `bridge.py` | The ESP32 bridge (`tv-remote serve`) |
 | `mirror_audio.py` | Sound routing while mirroring on Linux (a user service) |
+| `winmirror.py` | Mirroring one window on Windows: the window list, the live copy, finding the TV's display |
 | `install.sh`, `packaging/` | Linux install, with the menu entry and service templates |
 | `install.ps1`, `tools/patch_pyatv.py`, `tools/make_icon.py` | Windows install, and the helpers it runs |
 | `requirements.in`, `requirements.lock` | What the installers ask for, and every package they install at one tested version (pip constraints; how to regenerate is in the lock's header) |

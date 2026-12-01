@@ -18,6 +18,7 @@ import pytest
 
 import cast
 import tv_remote as core
+import winmirror
 
 TOOLS = Path(__file__).resolve().parent / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -171,3 +172,56 @@ def test_stylesheet_icon_paths_survive_windows_backslashes(monkeypatch):
     monkeypatch.setattr(rq, "ICONS", PureWindowsPath(r"C:\Users\someone\tv-remote\icons"))
     urls = [u for u in rq.stylesheet().split("url(")[1:]]
     assert urls and all(u.startswith("C:/Users/someone/tv-remote/icons/") for u in urls)  # QSS eats "\"
+
+
+# -- one window to the TV: winmirror.py's pure parts (test_gui.py runs the flow with its Win32 calls faked)
+
+
+def test_a_window_is_scaled_to_fit_the_tv_with_bars():
+    assert winmirror.fit(1920, 1080, 1920, 1080) == (0, 0, 1920, 1080)  # 16:9 fills the TV
+    assert winmirror.fit(1000, 700, 1920, 1080) == (188, 0, 1543, 1080)  # narrower: bars at the sides
+    assert winmirror.fit(2560, 1080, 1920, 1080) == (0, 135, 1920, 810)  # wider: bars above and below
+    assert winmirror.fit(960, 540, 1920, 1080) == (0, 0, 1920, 1080)  # small windows are scaled up
+    assert winmirror.fit(0, 0, 1920, 1080) == (0, 0, 0, 0)  # no picture yet
+
+
+@pytest.mark.parametrize("title, cls, ex, owned, cloaked, ours, listed", [
+    ("Video - Brave", "Chrome_WidgetWin_1", 0x100, False, False, False, True),
+    ("", "Chrome_WidgetWin_1", 0x100, False, False, False, False),  # untitled helper windows
+    ("Clock.ini", "RainmeterMeterWindow", 0x80080, False, False, False, False),  # tool windows
+    ("Settings", "ApplicationFrameWindow", 0x200100, False, True, False, False),  # cloaked (suspended apps)
+    ("Find", "#32770", 0x100, True, False, False, False),  # owned dialogs belong to their window
+    ("Player", "MainWnd", 0x40000, True, False, False, True),  # ...unless they ask for a taskbar button
+    ("Program Manager", "Progman", 0, False, False, False, False),  # the desktop
+    ("Samsung TV Remote", "Qt6120QWindowIcon", 0x100, False, False, True, False),  # the remote itself
+])
+def test_the_window_list_is_what_the_taskbar_shows(title, cls, ex, owned, cloaked, ours, listed):
+    assert winmirror.pickable(title, cls, ex, owned, cloaked, ours) is listed
+
+
+def test_the_tv_is_found_as_its_own_display_or_a_copy():
+    tv = winmirror.MIRACAST
+    laptop, monitor = (r"\\.\DISPLAY1", 0x80000000, "a"), (r"\\.\DISPLAY5", 5, "b")
+    assert winmirror.tv_state([laptop, monitor]) == (None, None)
+    assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY7", tv, "c")]) == ("extended", r"\\.\DISPLAY7")
+    assert winmirror.tv_state([laptop, monitor, (r"\\.\DISPLAY5", tv, "b")]) == ("cloned", None)  # Duplicate
+
+
+def test_extend_runs_windows_own_display_switch(monkeypatch):
+    ran = []
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(winmirror.subprocess, "Popen", lambda args, **kw: ran.append(args))
+    winmirror.extend_displays()
+    assert len(ran) == 1 and ran[0][0].endswith("DisplaySwitch.exe") and ran[0][1:] == ["/extend"]
+
+
+def test_a_thumbnail_windows_refuses_is_an_error(monkeypatch):
+    calls = []
+
+    def register(dest, source, handle):  # E_INVALIDARG, as for a window that's gone
+        calls.append((dest, source))
+        return -2147024809
+    monkeypatch.setattr(winmirror, "_dwmapi", lambda: SimpleNamespace(DwmRegisterThumbnail=register))
+    with pytest.raises(OSError, match="0x80070057"):
+        winmirror.Thumbnail(1, 2)
+    assert calls == [(1, 2)]

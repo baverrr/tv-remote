@@ -16,6 +16,8 @@ import threading
 import time
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no windows pop up on screen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QFrame, QToolButton
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QToolButton
 
 import appletv
 import remote_qt as rq
@@ -2365,3 +2367,208 @@ def test_the_pipe_key_check_gives_up_on_a_caller_that_stalls():
     ours, theirs = Pipe()
     with ours, theirs, pytest.raises(TimeoutError):
         deliver_challenge(rq._TimedConnection(ours, 0.1), b"k" * 32)  # pyright: ignore[reportArgumentType]
+
+
+# -- one window to the TV (Windows): winmirror's Win32 calls are faked, so this runs everywhere
+
+
+class FakeThumbnail:
+    """winmirror.Thumbnail for a 1000x700 window, recording where it's drawn."""
+    made: ClassVar[list] = []
+    fail = False
+
+    def __init__(self, dest, source):
+        if FakeThumbnail.fail:
+            raise OSError("Windows couldn't show that window (DWM error 0x80070057)")
+        self.source, self.placed, self.hidden, self.closed = source, [], 0, False
+        FakeThumbnail.made.append(self)
+
+    def source_size(self):
+        return (1000, 700)
+
+    def place(self, *rect):
+        self.placed.append(rect)
+
+    def hide(self):
+        self.hidden += 1
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def desk(monkeypatch, qapp):
+    """A fake Windows desktop: two windows, a TV not connected yet, Win+K and Extend recorded. The TV's
+    display is the offscreen screen (found by its corner, as on Windows)."""
+    state = SimpleNamespace(tv=(None, None), alive=True, minimized=False, win_k=0, extended=0)
+    corner = qapp.primaryScreen().geometry().topLeft()
+
+    def extend():
+        state.extended += 1
+        state.tv = ("extended", "TV")
+    monkeypatch.setattr(core, "WINDOWS", True)
+    monkeypatch.setattr(core, "press_win_k", lambda: setattr(state, "win_k", state.win_k + 1))
+    monkeypatch.setattr(rq.winmirror, "list_windows", lambda: [(101, "Video - Brave"), (102, "Notes")])
+    monkeypatch.setattr(rq.winmirror, "tv_display", lambda: state.tv)
+    monkeypatch.setattr(rq.winmirror, "extend_displays", extend)
+    monkeypatch.setattr(rq.winmirror, "monitor_origin", lambda gdi: (corner.x(), corner.y()))
+    monkeypatch.setattr(rq.winmirror, "is_window", lambda h: state.alive)
+    monkeypatch.setattr(rq.winmirror, "is_minimized", lambda h: state.minimized)
+    monkeypatch.setattr(rq.winmirror, "client_size", lambda h: (1920, 1080))
+    monkeypatch.setattr(rq.winmirror, "Thumbnail", FakeThumbnail)
+    FakeThumbnail.made, FakeThumbnail.fail = [], False
+    return state
+
+
+@pytest.fixture
+def win_remote(desk, qtbot, sent, monkeypatch):
+    """The Samsung remote as Windows builds it; its window picker takes the first window."""
+    monkeypatch.setattr(rq.WindowPicker, "exec", lambda self: QDialog.DialogCode.Accepted)
+    w = rq.RemoteWindow(core.load_config())
+    qtbot.addWidget(w)
+    w.show()
+    qtbot.waitExposed(w)
+    qtbot.waitUntil(lambda: w.status_text.text().startswith("Connected"))
+    yield w
+    w.stop_window_mirror(quiet=True)
+
+
+def mirror_texts(w):
+    return [a.text() for a in w.mirror_menu.actions() if a.isVisible()]
+
+
+def on_tv(w, desk):
+    """Mirror the first window to a TV that's already a display of its own."""
+    desk.tv = ("extended", "TV")
+    w.mirror_window()
+    return w.window_view, FakeThumbnail.made[-1]
+
+
+def test_the_picker_lists_the_windows_front_one_chosen(qtbot, desk):
+    picker = rq.WindowPicker(None, rq.winmirror.list_windows())
+    qtbot.addWidget(picker)
+    assert [picker.list.item(i).text() for i in range(picker.list.count())] == ["Video - Brave", "Notes"]
+    assert picker.ok.isEnabled() and picker.chosen() == (101, "Video - Brave")
+    picker.list.setCurrentRow(1)
+    assert picker.chosen() == (102, "Notes")
+    empty = rq.WindowPicker(None, [])
+    qtbot.addWidget(empty)
+    assert not empty.ok.isEnabled() and empty.chosen() is None
+
+
+def test_mirror_on_windows_offers_the_whole_screen_or_one_window(win_remote, qtbot, monkeypatch):
+    win_remote.mirror_menu.aboutToShow.emit()
+    assert mirror_texts(win_remote) == ["Whole screen", "One window…"]  # nothing to stop yet
+    started = []
+    monkeypatch.setattr(core, "start_mirroring", lambda: started.append(True))
+    win_remote.mirror_menu.actions()[0].trigger()
+    qtbot.waitUntil(lambda: bool(started))  # Windows' Cast panel, as before
+
+
+def test_one_window_waits_for_the_tv_then_shows_on_it(win_remote, desk):
+    win_remote.mirror_window()
+    assert desk.win_k == 1 and win_remote.tv_wait.isActive() and win_remote.window_view is None
+    assert win_remote.status_text.text() == rq.WINDOW_MIRROR_HINT
+    win_remote.wait_for_tv()  # still connecting
+    assert win_remote.window_view is None and desk.extended == 0
+    desk.tv = ("cloned", None)  # the Cast panel connected it as a copy of this screen
+    win_remote.wait_for_tv()
+    assert desk.extended == 1 and win_remote.window_view is None  # Extend asked for; it shows next tick
+    win_remote.wait_for_tv()
+    view, thumb = win_remote.window_view, FakeThumbnail.made[-1]
+    assert view.isVisible() and not win_remote.tv_wait.isActive() and thumb.source == 101
+    assert view.screen() is QApplication.primaryScreen()
+    assert thumb.placed == [(188, 0, 1543, 1080)]  # the 1000x700 window as large as fits 1920x1080
+    assert win_remote.status_text.text() == "Showing “Video - Brave” on the TV"
+    win_remote.mirror_menu.aboutToShow.emit()
+    assert "Stop showing the window" in mirror_texts(win_remote)
+
+
+def test_a_tv_already_extended_shows_the_window_at_once(win_remote, desk):
+    view, _ = on_tv(win_remote, desk)
+    assert desk.win_k == 0 and view is not None and not win_remote.tv_wait.isActive()
+
+
+def test_a_minimized_window_shows_a_note_until_restored(win_remote, desk):
+    view, thumb = on_tv(win_remote, desk)
+    desk.minimized = True
+    view.check()
+    assert view.minimized and thumb.hidden == 1  # not its frozen last frame
+    desk.minimized = False
+    view.check()
+    assert not view.minimized and len(thumb.placed) == 2  # drawn again, live
+
+
+def test_closing_the_window_stops_mirroring_it(win_remote, desk):
+    view, thumb = on_tv(win_remote, desk)
+    desk.alive = False
+    view.check()
+    assert win_remote.window_view is None and thumb.closed
+    assert win_remote.status_text.text().startswith("“Video - Brave” was closed")
+
+
+@pytest.mark.parametrize("how", ["menu", "esc"])
+def test_stopping_says_how_to_disconnect(win_remote, desk, qtbot, how):
+    view, thumb = on_tv(win_remote, desk)
+    if how == "menu":
+        win_remote.stop_window_mirror()
+    else:
+        qtbot.keyPress(view, Qt.Key.Key_Escape)
+    assert win_remote.window_view is None and thumb.closed
+    assert win_remote.status_text.text() == rq.STOPPED_WINDOW_MIRROR[0]
+
+
+def test_the_tv_disconnecting_closes_the_view(win_remote, desk):
+    view, thumb = on_tv(win_remote, desk)
+    view.screen_removed(view.screen())
+    assert win_remote.window_view is None and thumb.closed
+    assert win_remote.status_text.text().startswith("The TV disconnected")
+
+
+def test_a_window_windows_wont_show_is_reported(win_remote, desk):
+    FakeThumbnail.fail = True
+    desk.tv = ("extended", "TV")
+    win_remote.mirror_window()
+    assert win_remote.window_view is None
+    assert win_remote.status_text.text().startswith("Windows couldn't show that window")
+
+
+def test_picking_another_window_replaces_the_first(win_remote, desk, monkeypatch):
+    _, first = on_tv(win_remote, desk)
+    monkeypatch.setattr(rq.WindowPicker, "chosen", lambda self: (102, "Notes"))
+    win_remote.mirror_window()
+    assert first.closed and FakeThumbnail.made[-1].source == 102
+    assert win_remote.status_text.text() == "Showing “Notes” on the TV"
+
+
+@pytest.mark.parametrize("cloned", [False, True])
+def test_giving_up_on_the_tv_says_what_to_try(win_remote, desk, monkeypatch, cloned):
+    win_remote.mirror_window()
+    if cloned:  # connected, but Extend didn't take
+        monkeypatch.setattr(rq.winmirror, "extend_displays", lambda: None)
+        desk.tv = ("cloned", None)
+        win_remote.wait_for_tv()
+    win_remote.tv_wait_since -= rq.WAIT_FOR_TV_S + 1
+    win_remote.wait_for_tv()
+    assert not win_remote.tv_wait.isActive() and win_remote.window_view is None
+    assert win_remote.status_text.text() == (rq.TV_NOT_EXTENDED if cloned else rq.TV_NOT_CONNECTED)
+
+
+def test_cancelling_the_picker_changes_nothing(win_remote, desk, monkeypatch):
+    monkeypatch.setattr(rq.WindowPicker, "exec", lambda self: QDialog.DialogCode.Rejected)
+    win_remote.mirror_window()
+    assert desk.win_k == 0 and not win_remote.tv_wait.isActive()
+
+
+def test_closing_the_remote_closes_the_view(win_remote, desk):
+    _, thumb = on_tv(win_remote, desk)
+    win_remote.close()
+    assert win_remote.window_view is None and thumb.closed
+
+
+def test_linux_keeps_its_single_mirror_button(qtbot, sent, monkeypatch):
+    monkeypatch.setattr(core, "WINDOWS", False)
+    w = rq.RemoteWindow(core.load_config())
+    qtbot.addWidget(w)
+    mirror = next(b for b in w.findChildren(QToolButton) if b.accessibleName() == "Mirror this screen to the TV")
+    assert mirror.menu() is None and not hasattr(w, "mirror_menu")

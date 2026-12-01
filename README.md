@@ -77,7 +77,8 @@ A remote for Samsung TVs and Apple TVs that runs on your Linux or Windows comput
 1. **Set up your TV.** For an Apple TV, choose **Set up Apple TV…**, pick it from the list and type the two PINs it shows. For a Samsung TV, put its address in the settings file (below), open the remote and press **Allow** on the TV.
 2. **Press keys.** Click the keys, or use your keyboard. Press **?** in the window for the list of shortcuts.
 3. **Cast.** Press **TV Cast** (Samsung) or **AirPlay cast** (Apple TV) and pick files, or drag them onto the cast window.
-4. **Script it.** Every main action also works from the command line.
+4. **Mirror.** Press **Mirror screen** (Samsung). On Windows, choose **Whole screen** or **One window…**, which shows just that window on the TV. See [Screen mirroring](docs/details.md#screen-mirroring-samsung).
+5. **Script it.** Every main action also works from the command line.
 
 <details>
 <summary><b>Samsung TV settings and the command line</b></summary>
