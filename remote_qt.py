@@ -1384,8 +1384,9 @@ class RemoteWindow(QWidget):
         self.window_target, self.extend_asked = picker.chosen(), False
         if self.show_on_tv():
             return
-        core.press_win_k()  # connect the TV; it's switched to a display of its own once it's there
-        self.set_status(WINDOW_MIRROR_HINT)
+        if winmirror.tv_display()[0] is None:  # not connected yet (a copy of this screen is switched over)
+            core.press_win_k()  # connect the TV; it's made a display of its own once it's there
+            self.set_status(WINDOW_MIRROR_HINT)
         self.tv_wait_since = time.monotonic()
         self.tv_wait.start()
 
@@ -1399,8 +1400,8 @@ class RemoteWindow(QWidget):
             self.set_status("TV connected · giving it a display of its own…")
             return False
         screen = screen_for(gdi, winmirror.monitor_origin(gdi)) if state == "extended" else None
-        if not screen or not self.window_target:
-            return False
+        if not screen or is_main_screen(screen) or not self.window_target:
+            return False  # never a black full-screen window over this PC's own screen
         hwnd, title = self.window_target
         self.window_target = None
         self.window_view = WindowMirrorView(hwnd, title, screen)
@@ -2350,6 +2351,15 @@ TV_NOT_CONNECTED = "The TV didn't connect · try Mirror screen › One window ag
 TV_NOT_EXTENDED = "The TV still copies this screen · press Win+P, choose Extend, then try One window again"
 DISCONNECT_HINT = "the TV shows an empty desktop until you disconnect it in the Cast panel (Win+K)"
 STOPPED_WINDOW_MIRROR = (f"Stopped showing the window · {DISCONNECT_HINT}", "accent")
+TV_DISCONNECTED = ("The TV disconnected · stopped showing the window", "accent")
+
+
+def is_main_screen(screen):
+    return screen is QGuiApplication.primaryScreen()
+
+
+def screen_id(screen):
+    return screen.name(), screen.geometry()
 
 
 def screen_for(gdi_name, origin):
@@ -2413,6 +2423,7 @@ class WindowMirrorView(QWidget):
         self.sizes = None  # (window size, own size) the copy was last fitted to
         self.why = STOPPED_WINDOW_MIRROR
         self.done = False
+        self.tv_screen = screen_id(screen)  # the TV's display; if Qt moves this window off it, it stops
         self.setScreen(screen)
         self.setGeometry(screen.geometry())
         QGuiApplication.instance().screenRemoved.connect(self.screen_removed)
@@ -2432,6 +2443,9 @@ class WindowMirrorView(QWidget):
     def check(self):
         if not winmirror.is_window(self.hwnd):
             self.stop((f"“{self.title}” was closed · {DISCONNECT_HINT}", "accent"))
+            return
+        if screen_id(self.screen()) != self.tv_screen:  # the TV went away and Qt moved this onto a PC screen
+            self.stop(TV_DISCONNECTED)
             return
         minimized = winmirror.is_minimized(self.hwnd)
         if minimized != self.minimized:
@@ -2464,8 +2478,8 @@ class WindowMirrorView(QWidget):
             super().keyPressEvent(e)
 
     def screen_removed(self, screen):
-        if screen is self.screen():
-            self.stop(("The TV disconnected · stopped showing the window", "accent"))
+        if screen_id(screen) == self.tv_screen:
+            self.stop(TV_DISCONNECTED)
 
     def stop(self, why):
         self.why = why

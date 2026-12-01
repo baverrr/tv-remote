@@ -2416,6 +2416,7 @@ def desk(monkeypatch, qapp):
     monkeypatch.setattr(rq.winmirror, "is_minimized", lambda h: state.minimized)
     monkeypatch.setattr(rq.winmirror, "client_size", lambda h: (1920, 1080))
     monkeypatch.setattr(rq.winmirror, "Thumbnail", FakeThumbnail)
+    monkeypatch.setattr(rq, "is_main_screen", lambda screen: False)  # offscreen Qt has just the one screen
     FakeThumbnail.made, FakeThumbnail.fail = [], False
     return state
 
@@ -2487,6 +2488,30 @@ def test_one_window_waits_for_the_tv_then_shows_on_it(win_remote, desk):
 def test_a_tv_already_extended_shows_the_window_at_once(win_remote, desk):
     view, _ = on_tv(win_remote, desk)
     assert desk.win_k == 0 and view is not None and not win_remote.tv_wait.isActive()
+
+
+def test_a_tv_already_copying_the_screen_is_switched_without_the_cast_panel(win_remote, desk):
+    desk.tv = ("cloned", None)
+    win_remote.mirror_window()
+    assert desk.win_k == 0 and desk.extended == 1 and win_remote.tv_wait.isActive()
+    assert win_remote.status_text.text().startswith("TV connected")
+    win_remote.wait_for_tv()
+    assert win_remote.window_view is not None
+
+
+def test_the_view_never_covers_the_pcs_main_screen(win_remote, desk, monkeypatch):
+    monkeypatch.setattr(rq, "is_main_screen", lambda screen: True)  # e.g. Duplicate mistaken for Extend
+    desk.tv = ("extended", "TV")
+    win_remote.mirror_window()
+    assert win_remote.window_view is None and not FakeThumbnail.made and win_remote.tv_wait.isActive()
+
+
+def test_the_view_stops_if_it_leaves_the_tvs_screen(win_remote, desk):
+    view, thumb = on_tv(win_remote, desk)
+    view.tv_screen = ("gone", view.tv_screen[1])  # the TV went and Qt moved the view onto another screen
+    view.check()
+    assert win_remote.window_view is None and thumb.closed
+    assert win_remote.status_text.text() == rq.TV_DISCONNECTED[0]
 
 
 def test_a_minimized_window_shows_a_note_until_restored(win_remote, desk):

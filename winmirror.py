@@ -6,7 +6,9 @@ copy of the chosen window: a DWM thumbnail, the same thing the taskbar previews 
 compositor draws it on the GPU at the screen's refresh rate, so it works for browsers and video players
 (which draw with the GPU and come out black in GDI captures) and nothing passes through Python.
 
-What it can't do: show a minimized window live (DWM only has its last frame, so the TV says to restore it),
+The copy is only as live as the window: Chromium browsers stop drawing a window that's completely covered
+(their native occlusion tracking; --disable-features=CalculateNativeWinOcclusion turns it off), so the TV
+freezes too until part of it shows again. What it can't do: show a minimized window live (DWM only has its last frame, so the TV says to restore it),
 show the mouse pointer, or pick one browser tab (a tab is part of its browser window; drag it out into its
 own window first). The TV's sound is all of the PC's sound, as with whole-screen mirroring.
 

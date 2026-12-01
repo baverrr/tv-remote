@@ -145,8 +145,12 @@ On Windows the sound goes along by itself, all of it, not just the window's.
 Windows' Miracast only sends whole displays, so the remote puts a black full-screen window on the TV's
 display and has Windows draw a live copy of the chosen window into it (a DWM thumbnail, the same thing
 taskbar previews use). Windows' compositor draws it on the graphics card, so browsers and video players
-stay smooth, and the window keeps updating while other windows cover it. `winmirror.py` has the details.
+stay smooth. `winmirror.py` has the details.
 
+- **Covered browsers freeze.** Chrome, Edge and Brave stop drawing a window that other windows cover
+  completely, so the TV picture stops too. Keep a bit of the browser window showing, or add
+  `--disable-features=CalculateNativeWinOcclusion` to the end of the browser shortcut's Target and restart
+  the browser. Video players such as mpv keep going while covered. Firefox hasn't been tried.
 - **One browser tab:** not on its own. The TV shows the whole browser window, tabs and address bar
   included. Drag the tab out into a window of its own first, or press F11 in the browser for full screen.
 - **Minimized windows** have no live picture. The TV says so until you restore the window.
