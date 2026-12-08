@@ -1216,11 +1216,12 @@ def test_watcher_gives_up_on_a_tv_that_stopped_answering(monkeypatch, tmp_path):
     try:
         tick(c, cast.MAX_POLL_FAILURES - 1)
         assert c.current is not None  # a few missed polls are survivable
+        assert c.failures == 0  # and don't count as a failure
         assert statuses[-1] == "Cast error: No route to host"
         tick(c, 1)
         assert c.current is None  # so the CLI's cast exits and the GUI's play button resets
         assert statuses[-1] == "Lost contact with the TV (No route to host); casting stopped"
-        assert c.failures == cast.MAX_POLL_FAILURES  # so the CLI's cast exits 1
+        assert c.failures == 1  # lost contact: the CLI's cast exits 1
     finally:
         c.close()
 

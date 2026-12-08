@@ -420,6 +420,7 @@ class Caster:
             except Exception as e:
                 # Don't leave a half-loaded file looking like it's playing: end the queue and say which file.
                 self._clear()
+                self.failures += 1
                 raise RuntimeError(f"Couldn't play {path.name}: {e}") from e
             finally:
                 self.on_busy(False)
@@ -554,9 +555,9 @@ class Caster:
                         self.on_status("Finished")
         except Exception as e:  # noqa: BLE001 - the watcher thread must survive; the error is shown
             with self.lock:
-                self.failures += 1
-                self._poll_failures += 1
+                self._poll_failures += 1  # one missed poll that recovers is not a failure
                 if self._poll_failures >= MAX_POLL_FAILURES and self.current:
+                    self.failures += 1
                     # e.g. the TV was switched off mid-video: end the queue instead of retrying forever.
                     self._poll_failures = 0
                     self._clear()
