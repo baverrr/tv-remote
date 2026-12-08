@@ -1090,3 +1090,21 @@ def test_a_lost_connection_forgets_what_was_playing(client):
     client._lost(client.atv)
     assert client.playing is None
     assert appletv.AirPlayRenderer(client).position() == (0, 0)  # not 60 s on from a report that's stale
+
+
+def test_a_save_keeps_another_process_changes(config):
+    # The GUI, the bridge and the CLI each hold their own copy: one saving must not undo another's pairing.
+    config.write_text(json.dumps({"host": HOST, "token": "test", "apps": []}))
+    gui = core.load_config()
+    other = json.loads(config.read_text())
+    other["appletv"] = {"identifier": "x", "credentials": {"companion": "c"}}
+    config.write_text(json.dumps(other))  # the CLI paired an Apple TV meanwhile
+    gui["host"] = "tv.example"
+    core.save_config(gui)
+    saved = json.loads(config.read_text())
+    assert saved["host"] == "tv.example" and saved["appletv"]["credentials"] == {"companion": "c"}
+    assert gui["appletv"]["identifier"] == "x"  # and the GUI's copy sees it too
+    # A key this process removed stays removed.
+    del gui["token"]
+    core.save_config(gui)
+    assert "token" not in json.loads(config.read_text())

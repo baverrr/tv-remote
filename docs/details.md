@@ -275,7 +275,8 @@ button:
 ```
 
 Errors answer `400` (a key the TV doesn't have), `401` (token), `403` (address not allowed), `404`
-(unknown request or app) or `502` (the TV didn't answer or refused). `"bridge_listen"` in the settings
+(unknown request or app), `413` (a request with a body; none takes one) or `502` (the TV didn't answer
+or refused). `"bridge_listen"` in the settings
 picks the address to listen on (default: all).
 
 The touch remote in the picture is a "Cheap Yellow Display" (ESP32-2432S028R) build. It also sends the IR

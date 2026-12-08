@@ -341,6 +341,8 @@ class Caster:
         self.queue, self.index = [], -1
         self.slide_seconds = 8
         self.slideshow = True
+        # The command line sets this: a photo never "finishes", so its queue ends one slide after the last.
+        self.stop_after_last_photo = False
         self.paused = False
         self.lock = threading.RLock()
         self._started_at = 0  # when the current file was loaded (or a photo resumed)
@@ -512,6 +514,9 @@ class Caster:
                     slide_due = self.slideshow and time.time() - self._started_at >= self.slide_seconds
                     if slide_due and self._has_next():
                         self._play(self.index + 1)
+                    elif slide_due and self.stop_after_last_photo:
+                        self._clear()  # the TV has the photo already; it stays on screen
+                        self.on_status(f"Done: {cur.name} stays on the TV")
                     return
                 state = self.tv.state()
                 self._poll_failures = 0

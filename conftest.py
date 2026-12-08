@@ -23,3 +23,5 @@ class FakeTLS:
 def no_tls(monkeypatch):
     """TV._open_tls() as a stand-in socket and TEST_FINGERPRINT; tests fake websocket.create_connection."""
     monkeypatch.setattr(core.TV, "_open_tls", lambda self: (FakeTLS(), TEST_FINGERPRINT))
+    # save_config merges with what this process last loaded: start each test with nothing loaded.
+    monkeypatch.setattr(core, "_base", None)

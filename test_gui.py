@@ -1865,12 +1865,19 @@ def test_startup_with_the_tv_unreachable_does_not_connect(qtbot, qapp, sent, mon
     assert w.status_text.toolTip() == f"No answer from {HOST}: No route to host"
 
 
-@pytest.mark.parametrize(("woke", "out"), [(True, "TV is on"), (False, "Sent the wake packet")])
-def test_cli_on(monkeypatch, capsys, woke, out):
+def test_cli_on(monkeypatch, capsys):
     monkeypatch.setattr(core.TV, "wake", lambda self: None)
-    monkeypatch.setattr(core.TV, "wait_until_on", lambda self, timeout=25: woke)
+    monkeypatch.setattr(core.TV, "wait_until_on", lambda self, timeout=25: True)
     core.cli(["on"])
-    assert capsys.readouterr().out.startswith(out)
+    assert capsys.readouterr().out.startswith("TV is on")
+
+
+def test_cli_on_that_fails_exits_nonzero(monkeypatch):
+    # `tv-remote on && ...` must stop when the TV didn't come on.
+    monkeypatch.setattr(core.TV, "wake", lambda self: None)
+    monkeypatch.setattr(core.TV, "wait_until_on", lambda self, timeout=25: False)
+    with pytest.raises(SystemExit, match="Sent the wake packet"):
+        core.cli(["on"])
 
 
 WIFI_HOST, WIFI_MAC, TV_ID = "192.0.2.78", "00:00:5e:00:53:78", "uuid:test-tv"

@@ -64,7 +64,8 @@ A remote for Samsung TVs and Apple TVs that runs on your Linux or Windows comput
    powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\tv-remote\install.ps1"
    ```
 
-   No Git? Download the project as a ZIP from GitHub, unpack it there and run the same script.
+   No Git? Download the project as a ZIP from GitHub and unpack it. The ZIP holds a `tv-remote-main`
+   folder: rename it to `tv-remote` in `%LOCALAPPDATA%`, then run the same script.
 
 3. Start it from the app menu or Start menu (**Samsung & Apple TV Remote**), or run:
 

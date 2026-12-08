@@ -12,6 +12,7 @@ CLI:  tv-remote [--device samsung|appletv] COMMAND   (default: the device used l
 """
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -132,6 +133,13 @@ def describe_error(e):
 
 
 def load_config():
+    cfg = _read_config()
+    global _base
+    _base = copy.deepcopy(cfg)
+    return cfg
+
+
+def _read_config():
     cfg = dict(DEFAULTS)
     try:
         user = json.loads(CONFIG.read_text(encoding="utf-8"))
@@ -223,10 +231,38 @@ def make_client(cfg, device, on_event=lambda event, data: None) -> Client:
 
 
 _save_lock = threading.Lock()  # the GUI saves app lists while a worker thread may save a scan
+_MISSING = object()
+_base = None  # the config as this process last loaded or saved it
+
+
+def _merge(base, mine, disk):
+    """Three-way merge into mine, in place (clients hold parts of it): what this process changed since
+    base keeps its value, everything else takes disk's, which may hold another process's change."""
+    for k in set(base) | set(mine) | set(disk):
+        b, m, d = base.get(k, _MISSING), mine.get(k, _MISSING), disk.get(k, _MISSING)
+        if isinstance(m, dict) and isinstance(d, dict):
+            _merge(b if isinstance(b, dict) else {}, m, d)
+        elif m == b:
+            if d is _MISSING:
+                mine.pop(k, None)
+            else:
+                mine[k] = d
 
 
 def save_config(cfg):
+    """Write cfg, merged with the file as it is now: the GUI, the bridge service and the CLI each hold
+    their own copy, so writing ours whole would undo another's change (an Apple TV pairing, the token).
+    shortcut: the merge and the write aren't locked across processes; two saves in the same instant
+    can still race. Add a lock file if that is ever seen."""
+    global _base
     with _save_lock:
+        try:
+            disk = _read_config()
+        except ConfigError:
+            disk = None  # unreadable: ours replaces it
+        if disk is not None and _base is not None:  # never loaded here: nothing to merge against
+            _merge(_base, cfg, disk)
+        _base = copy.deepcopy(cfg)
         CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = CONFIG.with_suffix(".tmp")
         tmp.unlink(missing_ok=True)  # a leftover could have looser permissions; O_CREAT keeps those
@@ -810,18 +846,18 @@ def run_command(tv, cfg, cmd, rest):
         tv.text(" ".join(rest))
     elif cmd == "on":
         tv.wake()
-        if tv.kind == "appletv":
-            print("Apple TV is on" if tv.wait_until_on() else "Sent power on, but the Apple TV still reports it's asleep")
-        else:
-            print("TV is on" if tv.wait_until_on() else WAKE_FAILED.format(host=tv.host))
+        # A failure exits 1 (message on stderr), so `tv-remote on && ...` stops there.
+        if not tv.wait_until_on():
+            sys.exit("Sent power on, but the Apple TV still reports it's asleep" if tv.kind == "appletv"
+                     else WAKE_FAILED.format(host=tv.host))
+        print("Apple TV is on" if tv.kind == "appletv" else "TV is on")
     elif cmd == "off":
         state = tv.power_state()
         apple = tv.kind == "appletv"
         if state == "on":
-            if tv.turn_off():
-                print("Apple TV is asleep" if apple else "TV turned off")
-            else:
-                print(tv.turn_off_failed)
+            if not tv.turn_off():
+                sys.exit(tv.turn_off_failed)
+            print("Apple TV is asleep" if apple else "TV turned off")
         elif state == "standby":
             print("Apple TV is already asleep" if apple else "TV is already in standby")
         else:
@@ -858,13 +894,18 @@ def run_command(tv, cfg, cmd, rest):
         else:
             tv.power_state()  # moves tv.host to wherever it answers (locate())
         done = threading.Event()
+        problems = []
 
         def on_status(text):
             print(text, file=sys.stderr)
+            low = text.lower()
+            if any(w in low for w in ("error", "skipped", "lost contact", "can't", "stopped:")):
+                problems.append(text)
             if caster.current is None:  # every way a queue ends (finished, stopped, unplayable) clears it
                 done.set()
 
         caster = cast.Caster(tv.host, on_status, renderer=tv.renderer())
+        caster.stop_after_last_photo = True
         try:
             caster.cast(rest)
             try:
@@ -873,6 +914,8 @@ def run_command(tv, cfg, cmd, rest):
                 caster.stop()
         finally:
             caster.close()
+        if problems:
+            sys.exit(1)  # the reasons were printed above
     else:
         sys.exit(__doc__)
 
