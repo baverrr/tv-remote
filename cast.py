@@ -343,6 +343,7 @@ class Caster:
         self.slideshow = True
         # The command line sets this: a photo never "finishes", so its queue ends one slide after the last.
         self.stop_after_last_photo = False
+        self.failures = 0  # files skipped or cut short, and cast errors; the command line exits 1 on any
         self.paused = False
         self.lock = threading.RLock()
         self._started_at = 0  # when the current file was loaded (or a photo resumed)
@@ -423,6 +424,7 @@ class Caster:
             finally:
                 self.on_busy(False)
             if skipped:
+                self.failures += len(skipped)
                 more = f" and {len(skipped) - 1} more" if len(skipped) > 1 else ""
                 self.on_status(f"Skipped {skipped[0]}{more} · {self.describe()}")
             else:
@@ -543,6 +545,7 @@ class Caster:
                     elif not self._near_end:  # stopped from the TV's own remote mid-file, or cut short
                         err = self.server and self.server.read_error
                         self._clear()
+                        self.failures += bool(err)
                         self.on_status(f"Stopped: {err}" if err else "Stopped on TV")
                     elif self._has_next():
                         self._play(self.index + 1)
@@ -551,6 +554,7 @@ class Caster:
                         self.on_status("Finished")
         except Exception as e:  # noqa: BLE001 - the watcher thread must survive; the error is shown
             with self.lock:
+                self.failures += 1
                 self._poll_failures += 1
                 if self._poll_failures >= MAX_POLL_FAILURES and self.current:
                     # e.g. the TV was switched off mid-video: end the queue instead of retrying forever.
@@ -562,6 +566,7 @@ class Caster:
 
     def _skip(self, reason):
         """Move past the current file the TV failed on, or end the queue if it was the last."""
+        self.failures += 1
         if self._has_next():
             self._play(self.index + 1)
             self.on_status(f"{reason}; skipped · {self.describe()}")

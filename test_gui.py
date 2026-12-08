@@ -1204,6 +1204,7 @@ def test_watcher_says_finished_after_the_last_file(monkeypatch, tmp_path):
     try:
         tick(c, 2)
         assert c.current is None and statuses[-1] == "Finished"
+        assert c.failures == 0  # a clean run: the CLI's cast exits 0, whatever the file is called
     finally:
         c.close()
 
@@ -1219,6 +1220,7 @@ def test_watcher_gives_up_on_a_tv_that_stopped_answering(monkeypatch, tmp_path):
         tick(c, 1)
         assert c.current is None  # so the CLI's cast exits and the GUI's play button resets
         assert statuses[-1] == "Lost contact with the TV (No route to host); casting stopped"
+        assert c.failures == cast.MAX_POLL_FAILURES  # so the CLI's cast exits 1
     finally:
         c.close()
 

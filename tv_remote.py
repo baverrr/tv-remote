@@ -894,13 +894,9 @@ def run_command(tv, cfg, cmd, rest):
         else:
             tv.power_state()  # moves tv.host to wherever it answers (locate())
         done = threading.Event()
-        problems = []
 
         def on_status(text):
             print(text, file=sys.stderr)
-            low = text.lower()
-            if any(w in low for w in ("error", "skipped", "lost contact", "can't", "stopped:")):
-                problems.append(text)
             if caster.current is None:  # every way a queue ends (finished, stopped, unplayable) clears it
                 done.set()
 
@@ -914,7 +910,7 @@ def run_command(tv, cfg, cmd, rest):
                 caster.stop()
         finally:
             caster.close()
-        if problems:
+        if caster.failures:
             sys.exit(1)  # the reasons were printed above
     else:
         sys.exit(__doc__)
