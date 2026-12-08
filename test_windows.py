@@ -250,13 +250,14 @@ def test_a_thumbnail_windows_refuses_is_an_error(monkeypatch):
     assert calls == [(1, 2)]
 
 
+# Off Windows, wintypes.LONG (in RECT and LUID) is 8 bytes and c_wchar 4, so every size differs there.
+@pytest.mark.skipif(sys.platform != "win32", reason="the structures only have Windows sizes on Windows")
 def test_the_win32_structures_have_windows_sizes():
-    w = ctypes.sizeof(ctypes.c_wchar)  # 2 on Windows; 4 on Linux, where the name buffers grow to match
     sizes = {winmirror.ThumbnailProperties: 48,  # DWM_THUMBNAIL_PROPERTIES, naturally aligned
              winmirror._Path: 72, winmirror._Mode: 64,  # DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_MODE_INFO
-             winmirror._SourceName: 20 + 32 * w,  # DISPLAYCONFIG_SOURCE_DEVICE_NAME: 84 on Windows
-             winmirror._AdapterName: 20 + 128 * w,  # DISPLAYCONFIG_ADAPTER_NAME: 276 on Windows
-             winmirror._MonitorInfo: 40 + 32 * w}  # MONITORINFOEXW: 104 on Windows
+             winmirror._SourceName: 84,  # DISPLAYCONFIG_SOURCE_DEVICE_NAME
+             winmirror._AdapterName: 276,  # DISPLAYCONFIG_ADAPTER_NAME
+             winmirror._MonitorInfo: 104}  # MONITORINFOEXW
     assert {t: ctypes.sizeof(t) for t in sizes} == sizes
     assert winmirror.ThumbnailProperties.fVisible.offset == 40  # where DWM reads it (checked on Windows 11)
 
